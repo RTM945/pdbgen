@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"runtime/debug"
-	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -22,7 +21,6 @@ type recordKey struct {
 type transaction struct {
 	tx     dbctx.SQLTx
 	dbName string // Config.Name
-	logSQL bool   // Config.ShowSQL：flush 的 Batch 记一条日志
 
 	// 持有的 bigint 咨询锁（ProcedureOptions.Lock）：声明了 lock 的表，只有这把锁保护的行可以改
 	lockKey int64
@@ -108,7 +106,6 @@ func (t *transaction) flush(ctx context.Context) error {
 		return nil
 	}
 
-	start := time.Now()
 	br := t.tx.SendBatch(ctx, batch)
 	var err error
 	for _, obj := range pending {
@@ -124,9 +121,6 @@ func (t *transaction) flush(ctx context.Context) error {
 	}
 	if closeErr := br.Close(); err == nil {
 		err = closeErr
-	}
-	if t.logSQL {
-		logBatch(ctx, start, batch, err)
 	}
 	return err
 }

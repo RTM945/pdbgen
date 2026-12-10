@@ -129,8 +129,8 @@ func (d *DB) procedure(ctx context.Context, opts ProcedureOptions, fn func(conte
 	if err != nil {
 		return d.failed(ctx, err)
 	}
-	txn := newTransaction(d.wrap(tx))
-	txn.dbName, txn.logSQL = d.name, d.showSQL
+	txn := newTransaction(tx)
+	txn.dbName = d.name
 	// 加锁在 fn 之前：fn 里登记的行，都是持有这把锁之后读出来的
 	txn.lockKey, txn.locked = opts.Lock.bigint()
 	ctx = dbctx.WithTransaction(ctx, txn)

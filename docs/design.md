@@ -41,14 +41,14 @@ pdbgen 是面向游戏服务端的 PostgreSQL 数据访问框架：`pdb.xml` 定
 | 场景 | 往返 | 耗时 | 分配 |
 |---|---|---|---|
 | 最小的 Procedure：BEGIN（带 SET LOCAL）、`GetById`、`SetTotal`、flush 一条 UPDATE、COMMIT（`BenchmarkProcedureGetSet/showSQL=false`） | 4 | 约 7.8ms | 73 次，4.3 KB |
-| 同上，`showSQL` 打开但 handler 只收 Error | 4 | 约 7.9ms | 75 次 |
+| 同上，`showSQL` 打开但 handler 只收 Error | 4 | 约 7.9ms | 81 次 |
 | 同上，先拿 uid 的 try 锁（玩家请求的写法） | 5 | 约 9.7ms | 87 次 |
 | SQL 日志格式化一条语句（`BenchmarkFormatSQL`，只有这一级别会输出时才做） | — | 约 770ns | 6 次 |
 | 实体改一列、拼 UPDATE、清脏位（`BenchmarkSetAndFlush`） | — | 约 230ns | 4 次 |
 | 写回同样的值（不置脏位） | — | 不到 1ns | 0 |
 
 - 73 次里有 11 次、约 0.9 KB 是 COMMIT 的上限（第 3 节）：一个带期限的 ctx，以及 pgx 为可取消的 ctx 起的 watcher goroutine。和一次往返相比可以忽略；配了 `transactionTimeoutMs` 的服务，每条语句本来就带这份开销。直接给底层连接设 deadline 可以省掉它，但 pgxpool 的 `Commit` 在内部就把连接还回池里，事后再清 deadline 会和下一个借到这条连接的请求冲突，所以没有这样做。
-- 级别不输出时 SQL 日志不格式化：以前 `showSQL` 打开、handler 只收 Error 时多 21 次分配，现在多 2 次（包一层的 `loggingSQLTx` 和 `loggingRow`）。
+- 级别不输出时 SQL 日志不格式化：以前 `showSQL` 打开、handler 只收 Error 时多 21 次分配，现在多 8 次（四次往返，tracer 每次往返记下开始时间和语句、挂到 ctx 上，各 2 次）。
 - 想降低延迟就减少往返：同一个事务里按主键再查走身份表、不发 SELECT（2.1）；所有修改在提交前合并成一个 Batch。
 
 ## 2. 核心不变量
@@ -240,8 +240,12 @@ Procedure(ctx, ProcedureOptions{Lock: AdvisoryLock2(ns, id)}, fn)      // 双 in
 
 ### 3.4 SQL 日志
 
-`showSQL="true"`（`Config.ShowSQL`）时每条语句记一条 `sql` 日志，flush 的 Batch 合并成一条 `sql batch`，参数换成字面量，可以直接粘去 psql 跑。落点用 `dbpool.SetLogger` 换，任何时候都可以调用（`sqlLog` 是 atomic：随时可能被写，每条日志都不加锁地读）；不设就用调用时的 `slog.Default()`。
+`showSQL="true"`（`Config.ShowSQL`）时给连接挂 pgx 的 tracer（`sqlTracer`），每条语句记一条 `sql` 日志，一个 Batch 合并成一条 `sql batch`，参数换成字面量，可以直接粘去 psql 跑。落点用 `dbpool.SetLogger` 换，任何时候都可以调用（`sqlLog` 是 atomic：随时可能被写，每条日志都不加锁地读）；不设就用调用时的 `slog.Default()`。
 
+- 结果读完、`Rows` 关闭时才记：执行中的错误（`statement_timeout`、除零……）要读行时才出现，`Query` 返回时还看不到。所以 `cost` 包含调用方逐行 `Scan` 的时间，不包含等池里连接的时间。
+- BEGIN、COMMIT 失败才记（每个事务都有，成功的不记）；ROLLBACK 不记，它只在连接已经断了时失败。
+- 手写 SQL 自己发的 Batch 也记。flush 的 UPDATE 没命中行（`ErrRowNotFound`）对 pgx 来说是成功的，日志里是 INFO，错误由 `Procedure` 返回。
+- 日志是在 tracer 里记的：按调用栈找业务代码位置的 handler，除了 pdbgen 还要跳过 `github.com/jackc/pgx` 的帧。
 - 先看这个级别会不会输出，不会就不格式化：格式化一条语句约 750ns、6 次分配。以前 showSQL 打开、handler 只收 Error 时，一次最小的 Procedure 从 61 次分配变成 82 次。
 - 日志带着调用方的 ctx（`LogAttrs(ctx, ...)`），handler 可以从 ctx 里取请求 ID 之类的属性。
 - 钩子 panic 的日志也走这个落点。
@@ -300,6 +304,13 @@ genddl 的输出包在 `BEGIN; ... COMMIT;` 里（PostgreSQL 的 DDL 是事务�
 - **Procedure 与 Transaction 的职责划分与命名**：[design-procedure-transaction.md](design-procedure-transaction.md)（提案，Phase 1-5 已实施）。实施时并入本文正文，并在变更记录里留痕。
 
 ## 7. 变更记录
+
+### 2026-12-09 SQL 日志改用 pgx tracer
+
+- **改了什么**：`showSQL` 打开时在 `New` 里给连接挂 `sqlTracer`（`pgx.QueryTracer` + `pgx.BatchTracer`），删掉包在 `SQLTx` 外面的 `loggingSQLTx` / `loggingRow` / `DB.wrap` 和 `transaction.logSQL`。
+- **为什么**：包装层在 `Query` 一返回就记日志，这时行还没读：执行中的错误记成了 INFO 成功，结果大的查询 `cost` 偏小（实测三行各 9000 字节、共 300ms 的查询记成 105ms）。tracer 在 `Rows` 关闭时才回调。
+- **影响范围**：只影响 `showSQL` 打开时的日志，事务语义、生成代码和公开 API 不变。多记的：读行时的错误、手写 SQL 自己发的 Batch、BEGIN / COMMIT 的失败。少记的：`ErrRowNotFound` 不再出现在 `sql batch` 的 `err` 里（错误照样返回）。从日志的调用栈找业务位置的项目要多跳过 pgx 的帧（expservergo 的 `common/logging/caller.go`）。
+- **验证状态**：本地 PG 18.7 直连，`go vet`、`PDBGEN_REQUIRE_DB=1 go test ./...` 通过；新增 `TestShowSQL`、`TestBatchLoggedOnce`。`-race` 跑 `./dbpool` 十几遍没有报竞态；`TestSQLErrorIsReturned` 偶尔失败，是到这个库的往返有几十毫秒、BEGIN 就用完了它 50ms 的预算，和这次改动无关。1.2 的分配数重测过，耗时没更新。
 
 ### 2026-11-04 服务端事务超时 serverTransactionTimeoutMs（PG 17+ transaction_timeout）
 

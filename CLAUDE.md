@@ -100,7 +100,7 @@ pdb.xml ──readxml──┬─> gen/ddl  连库内省 → CREATE/ALTER DDL（
 
 ### SQL 日志（[dbpool/logger.go](dbpool/logger.go)）
 
-`showSQL="true"` 时用 `loggingSQLTx` 包一层，每条语句记一条 message 为 `sql` 的日志（成功 Info / 失败 Error，查不到不算失败），flush 的 Batch 合并成一条 `sql batch`；`$1` 占位符会被替换成真实字面量（`nil` 是 `NULL`），方便直接粘到 psql。`QueryRow` 拖到 `Scan` 时才记，因为错误要到 `Scan` 才拿得到。先用 `Enabled` 看级别会不会输出，不会就不格式化（`TestLogSkipsDisabledLevel` 守着）；日志带调用方的 ctx。日志落点用 `SetLogger` 换，任何时候都能调（`sqlLog` 是 atomic），不设就用调用时的 `slog.Default()`；钩子 panic 的日志也走它。
+`showSQL="true"` 时给连接挂 pgx 的 tracer（`sqlTracer`），每条语句记一条 message 为 `sql` 的日志（成功 Info / 失败 Error，查不到不算失败），一个 Batch 合并成一条 `sql batch`；BEGIN / COMMIT 失败才记，ROLLBACK 不记；`$1` 占位符会被替换成真实字面量（`nil` 是 `NULL`），方便直接粘到 psql。日志等结果读完、`Rows` 关闭才记：执行中的错误要读行时才出现，不要改回在 `Query` 返回时记（`TestShowSQL` 守着）。先用 `Enabled` 看级别会不会输出，不会就不格式化（`TestLogSkipsDisabledLevel` 守着）；日志带调用方的 ctx。日志落点用 `SetLogger` 换，任何时候都能调（`sqlLog` 是 atomic），不设就用调用时的 `slog.Default()`；钩子 panic 的日志也走它。
 
 ## 约定
 

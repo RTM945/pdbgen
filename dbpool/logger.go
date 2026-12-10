@@ -2,7 +2,6 @@ package dbpool
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"log/slog"
 	"regexp"
@@ -12,9 +11,6 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgconn"
-
-	"pdbgen/dbctx"
 )
 
 // SetLogger 换掉 pdbgen 日志（SQL 日志、钩子 panic）的落点，不设就用 slog.Default()。
@@ -33,36 +29,64 @@ func log() *slog.Logger {
 	return slog.Default()
 }
 
-type loggingSQLTx struct {
-	dbctx.SQLTx
+// sqlTracer 是 ShowSQL 打开时挂在连接上的 pgx tracer（New），每条语句记一条日志。
+// 用 tracer 而不是在 SQLTx 外面包一层：Query 返回时行还没读，执行中的错误（statement_timeout、除零……）
+// 要读到那里才出现，耗时也没算完；pgx 等结果读完、Rows 关闭时才调 TraceQueryEnd。
+// cost 因此包含调用方逐行 Scan 的时间，不包含等池里连接的时间。
+type sqlTracer struct {
+	beginSQL string // 事务的 BEGIN（DB.beginSQL），成功时不记
 }
 
-func (o *loggingSQLTx) Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error) {
-	start := time.Now()
-	tag, err := o.SQLTx.Exec(ctx, sql, args...)
-	logSQL(ctx, start, sql, args, err)
-	return tag, err
+// pgx 在运行时断言 Tracer 有没有实现 BatchTracer，签名写错了编译不报错、batch 不记日志。
+var _ pgx.BatchTracer = sqlTracer{}
+
+type (
+	queryTraceKey struct{}
+	batchTraceKey struct{}
+)
+
+type queryTrace struct {
+	start time.Time
+	sql   string
+	args  []any
 }
 
-func (o *loggingSQLTx) Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error) {
-	start := time.Now()
-	rows, err := o.SQLTx.Query(ctx, sql, args...)
-	logSQL(ctx, start, sql, args, err)
-	return rows, err
+type batchTrace struct {
+	start  time.Time
+	batch  *pgx.Batch
+	logged bool
 }
 
-func (o *loggingSQLTx) QueryRow(ctx context.Context, sql string, args ...any) pgx.Row {
-	start := time.Now()
-	return &loggingRow{row: o.SQLTx.QueryRow(ctx, sql, args...), ctx: ctx, start: start, sql: sql, args: args}
+func (t sqlTracer) TraceQueryStart(ctx context.Context, _ *pgx.Conn, data pgx.TraceQueryStartData) context.Context {
+	return context.WithValue(ctx, queryTraceKey{}, &queryTrace{start: time.Now(), sql: data.SQL, args: data.Args})
 }
 
-// wrap 只在 ShowSQL 打开时才包这一层。包上之后每条 SQL 都会记一条
-// message 是 "sql" 的日志：成功 Info，失败 Error（err 作为属性带上）。
-func (d *DB) wrap(tx dbctx.SQLTx) dbctx.SQLTx {
-	if !d.showSQL {
-		return tx
+func (t sqlTracer) TraceQueryEnd(ctx context.Context, _ *pgx.Conn, data pgx.TraceQueryEndData) {
+	q := ctx.Value(queryTraceKey{}).(*queryTrace)
+	switch q.sql {
+	case t.beginSQL, "commit":
+		if data.Err == nil {
+			return // 每个事务都有，成功的不记
+		}
+	case "rollback":
+		return // 失败也不记：连接已经断了才会失败，断开的原因前面那条语句记过了（见 DB.rollback）
 	}
-	return &loggingSQLTx{SQLTx: tx}
+	logSQL(ctx, q.start, q.sql, q.args, data.Err)
+}
+
+func (t sqlTracer) TraceBatchStart(ctx context.Context, _ *pgx.Conn, data pgx.TraceBatchStartData) context.Context {
+	return context.WithValue(ctx, batchTraceKey{}, &batchTrace{start: time.Now(), batch: data.Batch})
+}
+
+func (t sqlTracer) TraceBatchQuery(context.Context, *pgx.Conn, pgx.TraceBatchQueryData) {}
+
+func (t sqlTracer) TraceBatchEnd(ctx context.Context, _ *pgx.Conn, data pgx.TraceBatchEndData) {
+	b := ctx.Value(batchTraceKey{}).(*batchTrace)
+	if b.logged {
+		return // SendBatch 自己就失败时，pgx 在 SendBatch 和 Close 里各调一次
+	}
+	b.logged = true
+	logBatch(ctx, b.start, b.batch, data.Err)
 }
 
 // logSQL 记一条语句。先看这个级别会不会输出，不会就不格式化：格式化一条语句要几百纳秒、好几次分配。
@@ -139,27 +163,4 @@ func sqlLiteral(v any) string {
 	default:
 		return fmt.Sprint(x)
 	}
-}
-
-// loggingRow 拖到 Scan 才记：错误要到 Scan 才拿得到。
-type loggingRow struct {
-	row    pgx.Row
-	ctx    context.Context
-	start  time.Time
-	sql    string
-	args   []any
-	logged bool
-}
-
-func (r *loggingRow) Scan(dest ...any) error {
-	err := r.row.Scan(dest...)
-	if !r.logged {
-		r.logged = true
-		logErr := err
-		if errors.Is(err, pgx.ErrNoRows) {
-			logErr = nil // 查不到是正常结果（GetByXxx 返回 nil），不是 SQL 错误
-		}
-		logSQL(r.ctx, r.start, r.sql, r.args, logErr)
-	}
-	return err
 }

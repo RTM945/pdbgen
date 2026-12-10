@@ -175,7 +175,6 @@ type DB struct {
 	beginSQL      string        // BEGIN 加上 SET LOCAL，见 buildBeginSQL
 	budget        time.Duration // Config.TransactionTimeout
 	commitTimeout time.Duration
-	showSQL       bool
 	stats         procedureCounters
 }
 
@@ -194,7 +193,9 @@ func New(ctx context.Context, cfg Config) (*DB, error) {
 		beginSQL:      buildBeginSQL(cfg.StatementTimeout, cfg.IdleInTransactionSessionTimeout, cfg.LockTimeout, cfg.ServerTransactionTimeout),
 		budget:        cfg.TransactionTimeout,
 		commitTimeout: cmp.Or(cfg.CommitTimeout, defaultCommitTimeout),
-		showSQL:       cfg.ShowSQL,
+	}
+	if cfg.ShowSQL {
+		pc.ConnConfig.Tracer = sqlTracer{beginSQL: d.beginSQL}
 	}
 	if d.pool, err = pgxpool.NewWithConfig(ctx, pc); err != nil {
 		return nil, err
@@ -295,7 +296,7 @@ func (d *DB) Query(ctx context.Context, fn func(context.Context) error) (err err
 			err = fmt.Errorf("%w: %w", ErrTimeout, err)
 		}
 	}()
-	return fn(dbctx.WithQuerier(ctx, d.name, d.wrap(d.pool)))
+	return fn(dbctx.WithQuerier(ctx, d.name, d.pool))
 }
 
 // overBudget 报告 err 是不是这次 Procedure / Query 自己的预算到期造成的，
