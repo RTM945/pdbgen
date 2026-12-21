@@ -239,6 +239,53 @@ func (t gMMail) GetById(ctx context.Context, id int64) *GMMail {
 	return t.queryId(ctx, q, id)
 }
 
+// selectTableGMMail 是 Select 链用的表信息。
+var selectTableGMMail = dbctx.SelectTable[*GMMail]{
+	Table:  "user_gm_mail",
+	DBName: DBName,
+	Head:   selectAllGMMail,
+	PK:     "\"id\"",
+	Scan:   scanGMMail,
+}
+
+// Select 开始一条查询，用词照 SQL：接着 Where<列>(op, v)、And<列>(op, v)（可选，op 是 >、>=、<、<=）、
+// OrderBy<列>()、Desc()、Limit(n)，最后 List() 或 First() 执行。能接哪些列由索引决定，写错的链编不过。
+// 带 Limit / First 时，本事务里这张表不能有还没落库的删除（dbctx.CheckNoPendingDelete）。
+func (t gMMail) Select(ctx context.Context) GMMailSelect {
+	return GMMailSelect{dbctx.NewSelect(ctx, &selectTableGMMail, "", 0)}
+}
+
+type GMMailSelect struct{ s dbctx.Select[*GMMail] }
+
+// WhereId 加条件 id op v，op 是 >、>=、<、<=。
+func (s GMMailSelect) WhereId(op string, v int64) GMMailSelectWhereId {
+	return GMMailSelectWhereId{s.s.Where("\"id\"", 0, op, v)}
+}
+
+// OrderById 按 id 排序。
+func (s GMMailSelect) OrderById() dbctx.Ordered[*GMMail] {
+	return s.s.OrderBy("\"id\"", 0)
+}
+
+type GMMailSelectWhereId struct{ s dbctx.Select[*GMMail] }
+
+// AndId 在 id 上再加一个条件，和 WhereId 的不在同一边（一个下界、一个上界）。
+func (s GMMailSelectWhereId) AndId(op string, v int64) GMMailSelectAndId {
+	return GMMailSelectAndId{s.s.And(op, v)}
+}
+
+// OrderById 按 id 排序。
+func (s GMMailSelectWhereId) OrderById() dbctx.Ordered[*GMMail] {
+	return s.s.OrderBy("\"id\"", 0)
+}
+
+type GMMailSelectAndId struct{ s dbctx.Select[*GMMail] }
+
+// OrderById 按 id 排序。
+func (s GMMailSelectAndId) OrderById() dbctx.Ordered[*GMMail] {
+	return s.s.OrderBy("\"id\"", 0)
+}
+
 // DeleteById 按主键标记删除，提交前 flush 成 DELETE；找不到返回 false。
 func (t gMMail) DeleteById(ctx context.Context, id int64) bool {
 	o := t.GetById(ctx, id)

@@ -88,9 +88,61 @@ func TestGenerateTablePartialIndex(t *testing.T) {
 		`WHERE \"uid\" = $1 AND \"state\" = -1 AND NOT \"worker_enabled\""`,
 		`dbctx.CheckPredicate(ctx, "probe", dirtyProbeUid|dirtyProbeState|dirtyProbeWorkerEnabled)`,
 	)
-	// 一个查询只生成一个方法，事务内外都能调，不再有 SelectXxx。
-	if strings.Contains(src, ") Select") {
-		t.Fatal("不应该再生成 SelectXxx")
+	// 一个查询只生成一个方法，事务内外都能调，不再有 SelectXxx；部分索引也不进 Select 链。
+	for _, unwanted := range []string{"SelectWorkerEnabled", "SelectFailedByUid", "SelectByUid", "WhereUid", "WhereState"} {
+		if strings.Contains(src, unwanted) {
+			t.Fatalf("不应该生成 %s", unwanted)
+		}
+	}
+}
+
+// TestGenerateTableSelect Select 链按主键和普通索引的前缀生成：每个前缀一个入口（Select / SelectBy<等值列>），
+// 入口上只有下一列的 Where / OrderBy；整个索引都等值的（唯一索引 (npcId, kind) 的 SelectByNpcIdKind）、
+// 不在索引里的列（state）、部分索引都不生成。列的类型不限（name 是 string）。
+func TestGenerateTableSelect(t *testing.T) {
+	src := generate(t, probeSchema([]readxml.Variable{
+		{Name: "uid", Type: "int64"},
+		{Name: "syncSeq", Type: "int64"},
+		{Name: "npcId", Type: "int32"},
+		{Name: "kind", Type: "int8"},
+		{Name: "name", Type: "string"},
+		{Name: "state", Type: "int32"},
+	},
+		readxml.Index{Variable: "uid, syncSeq"},
+		readxml.Index{Variable: "uid, name"},
+		readxml.Index{Variable: "npcId, kind", Unique: true},
+		readxml.Index{Variable: "uid", Where: "state=0", Method: "PendingByUid"},
+	))
+	mustContain(t, src,
+		`var selectTableProbe = dbctx.SelectTable[*Probe]{`,
+
+		"func (t probe) Select(ctx context.Context) ProbeSelect {",
+		`return ProbeSelect{dbctx.NewSelect(ctx, &selectTableProbe, "", 0)}`,
+		"func (s ProbeSelect) WhereId(op string, v int64) ProbeSelectWhereId {",
+		`return ProbeSelectWhereId{s.s.Where("\"id\"", 0, op, v)}`,
+		"func (s ProbeSelect) OrderByUid() dbctx.Ordered[*Probe] {",
+		"func (s ProbeSelect) OrderByNpcId() dbctx.Ordered[*Probe] {",
+
+		"func (t probe) SelectByUid(ctx context.Context, uid int64) ProbeSelectByUid {",
+		`return ProbeSelectByUid{dbctx.NewSelect(ctx, &selectTableProbe, "\"uid\" = $1", dirtyProbeUid, uid)}`,
+		"func (s ProbeSelectByUid) WhereSyncSeq(op string, v int64) ProbeSelectByUidWhereSyncSeq {",
+		`return ProbeSelectByUidWhereSyncSeq{s.s.Where("\"sync_seq\"", dirtyProbeSyncSeq, op, v)}`,
+		"func (s ProbeSelectByUidWhereSyncSeq) AndSyncSeq(op string, v int64) ProbeSelectByUidAndSyncSeq {",
+		"func (s ProbeSelectByUidAndSyncSeq) OrderBySyncSeq() dbctx.Ordered[*Probe] {",
+		"func (s ProbeSelectByUid) WhereName(op string, v string) ProbeSelectByUidWhereName {",
+
+		"func (t probe) SelectByNpcId(ctx context.Context, npcId int32) ProbeSelectByNpcId {",
+		"func (s ProbeSelectByNpcId) OrderByKind() dbctx.Ordered[*Probe] {",
+	)
+	for _, unwanted := range []string{
+		"SelectByNpcIdKind", "SelectByUidSyncSeq", // 整个索引都等值：GetBy… / ListBy…
+		"WhereState", "OrderByState", "SelectByState", "SelectPendingByUid", // 不在普通索引里
+		"ProbeSelect) WhereSyncSeq", "ProbeSelect) WhereKind", "ProbeSelectByUid) WhereKind", // 不是这个入口的下一列
+		"ProbeSelectWhereId) AndUid", "ProbeSelectAndId) AndId", // And 只在 Where 之后、同一列、一次
+	} {
+		if strings.Contains(src, unwanted) {
+			t.Fatalf("不应该生成 %s:\n%s", unwanted, src)
+		}
 	}
 }
 
@@ -145,6 +197,9 @@ func TestBuildTableGenRejects(t *testing.T) {
 		{"lock 列不是 int64", withLock(probeSchema([]readxml.Variable{str}), "name"), "必须是 int64"},
 		{"和 foreign 字段同名", probeSchema([]readxml.Variable{{Name: "foreign", Type: "bool"}}), "内部名字冲突"},
 		{"和 LockKey 方法同名", probeSchema([]readxml.Variable{{Name: "lockKey", Type: "int64"}}), "内部名字冲突"},
+		{"Select 入口方法名重复", probeSchema([]readxml.Variable{
+			{Name: "uid", Type: "int64"}, {Name: "x", Type: "int64"}, {Name: "y", Type: "int64"}, {Name: "z", Type: "int64"}, {Name: "uidX", Type: "int64"},
+		}, readxml.Index{Variable: "uid, x, y"}, readxml.Index{Variable: "uidX, z"}), "SelectByUidX"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			_, err := buildTableGen(tc.schema, tc.schema.Tables[0])
