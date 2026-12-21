@@ -185,16 +185,51 @@ func (t user) GetById(ctx context.Context, id int64) *User {
 	return t.queryId(ctx, q, id)
 }
 
-// ListOrderById 查 [WHERE id >/>=/</<= ...] ORDER BY id [DESC] [LIMIT n]。
-// clause 给 id 的条件、方向和行数上限，用词照 SQL：dbctx.Where(">", v).And("<=", w).Desc().Limit(n)，
-// 零值 dbctx.Clause[int64]{} 表示不加条件。带 LIMIT 时，本事务里这张表不能有还没落库的删除（dbctx.CheckNoPendingDelete）。
-func (t user) ListOrderById(ctx context.Context, clause dbctx.Clause[int64]) []*User {
-	q := dbctx.ReaderFromCtx(ctx, DBName)
-	if clause.HasLimit() {
-		dbctx.CheckNoPendingDelete(ctx, "user")
-	}
-	query, args := clause.Query(selectAllUser, "", "\"id\"", "\"id\"")
-	return dbctx.QueryList(ctx, q, query, scanUser, args...)
+// selectTableUser 是 Select 链用的表信息。
+var selectTableUser = dbctx.SelectTable[*User]{
+	Table:  "user",
+	DBName: DBName,
+	Head:   selectAllUser,
+	PK:     "\"id\"",
+	Scan:   scanUser,
+}
+
+// Select 开始一条查询，用词照 SQL：接着 Where<列>(op, v)、And<列>(op, v)（可选，op 是 >、>=、<、<=）、
+// OrderBy<列>()、Desc()、Limit(n)，最后 List() 或 First() 执行。能接哪些列由索引决定，写错的链编不过。
+// 带 Limit / First 时，本事务里这张表不能有还没落库的删除（dbctx.CheckNoPendingDelete）。
+func (t user) Select(ctx context.Context) UserSelect {
+	return UserSelect{dbctx.NewSelect(ctx, &selectTableUser, "", 0)}
+}
+
+type UserSelect struct{ s dbctx.Select[*User] }
+
+// WhereId 加条件 id op v，op 是 >、>=、<、<=。
+func (s UserSelect) WhereId(op string, v int64) UserSelectWhereId {
+	return UserSelectWhereId{s.s.Where("\"id\"", 0, op, v)}
+}
+
+// OrderById 按 id 排序。
+func (s UserSelect) OrderById() dbctx.Ordered[*User] {
+	return s.s.OrderBy("\"id\"", 0)
+}
+
+type UserSelectWhereId struct{ s dbctx.Select[*User] }
+
+// AndId 在 id 上再加一个条件，和 WhereId 的不在同一边（一个下界、一个上界）。
+func (s UserSelectWhereId) AndId(op string, v int64) UserSelectAndId {
+	return UserSelectAndId{s.s.And(op, v)}
+}
+
+// OrderById 按 id 排序。
+func (s UserSelectWhereId) OrderById() dbctx.Ordered[*User] {
+	return s.s.OrderBy("\"id\"", 0)
+}
+
+type UserSelectAndId struct{ s dbctx.Select[*User] }
+
+// OrderById 按 id 排序。
+func (s UserSelectAndId) OrderById() dbctx.Ordered[*User] {
+	return s.s.OrderBy("\"id\"", 0)
 }
 
 // DeleteById 按主键标记删除，提交前 flush 成 DELETE；找不到返回 false。

@@ -214,29 +214,118 @@ func (t redEnvelope) GetByUidActId(ctx context.Context, uid int64, actId int32) 
 	return t.queryUidActId(ctx, q, uid, actId)
 }
 
-// ListOrderById 查 [WHERE id >/>=/</<= ...] ORDER BY id [DESC] [LIMIT n]。
-// clause 给 id 的条件、方向和行数上限，用词照 SQL：dbctx.Where(">", v).And("<=", w).Desc().Limit(n)，
-// 零值 dbctx.Clause[int64]{} 表示不加条件。带 LIMIT 时，本事务里这张表不能有还没落库的删除（dbctx.CheckNoPendingDelete）。
-func (t redEnvelope) ListOrderById(ctx context.Context, clause dbctx.Clause[int64]) []*RedEnvelope {
-	q := dbctx.ReaderFromCtx(ctx, DBName)
-	if clause.HasLimit() {
-		dbctx.CheckNoPendingDelete(ctx, "user_red_envelope")
-	}
-	query, args := clause.Query(selectAllRedEnvelope, "", "\"id\"", "\"id\"")
-	return dbctx.QueryList(ctx, q, query, scanRedEnvelope, args...)
+// selectTableRedEnvelope 是 Select 链用的表信息。
+var selectTableRedEnvelope = dbctx.SelectTable[*RedEnvelope]{
+	Table:  "user_red_envelope",
+	DBName: DBName,
+	Head:   selectAllRedEnvelope,
+	PK:     "\"id\"",
+	Scan:   scanRedEnvelope,
 }
 
-// ListByUidOrderByActId 查 WHERE uid = $1 [AND act_id >/>=/</<= ...] ORDER BY act_id, id [DESC] [LIMIT n]。
-// clause 给 act_id 的条件、方向和行数上限，用词照 SQL：dbctx.Where(">", v).And("<=", w).Desc().Limit(n)，
-// 零值 dbctx.Clause[int32]{} 表示不加条件。带 LIMIT 时，本事务里这张表不能有还没落库的删除（dbctx.CheckNoPendingDelete）。
-func (t redEnvelope) ListByUidOrderByActId(ctx context.Context, uid int64, clause dbctx.Clause[int32]) []*RedEnvelope {
-	q := dbctx.ReaderFromCtx(ctx, DBName)
-	dbctx.CheckPredicate(ctx, "user_red_envelope", dirtyRedEnvelopeUid|dirtyRedEnvelopeActId)
-	if clause.HasLimit() {
-		dbctx.CheckNoPendingDelete(ctx, "user_red_envelope")
-	}
-	query, args := clause.Query(selectAllRedEnvelope, "\"uid\" = $1", "\"act_id\"", "\"id\"", uid)
-	return dbctx.QueryList(ctx, q, query, scanRedEnvelope, args...)
+// Select 开始一条查询，用词照 SQL：接着 Where<列>(op, v)、And<列>(op, v)（可选，op 是 >、>=、<、<=）、
+// OrderBy<列>()、Desc()、Limit(n)，最后 List() 或 First() 执行。能接哪些列由索引决定，写错的链编不过。
+// 带 Limit / First 时，本事务里这张表不能有还没落库的删除（dbctx.CheckNoPendingDelete）。
+func (t redEnvelope) Select(ctx context.Context) RedEnvelopeSelect {
+	return RedEnvelopeSelect{dbctx.NewSelect(ctx, &selectTableRedEnvelope, "", 0)}
+}
+
+type RedEnvelopeSelect struct{ s dbctx.Select[*RedEnvelope] }
+
+// WhereId 加条件 id op v，op 是 >、>=、<、<=。
+func (s RedEnvelopeSelect) WhereId(op string, v int64) RedEnvelopeSelectWhereId {
+	return RedEnvelopeSelectWhereId{s.s.Where("\"id\"", 0, op, v)}
+}
+
+// OrderById 按 id 排序。
+func (s RedEnvelopeSelect) OrderById() dbctx.Ordered[*RedEnvelope] {
+	return s.s.OrderBy("\"id\"", 0)
+}
+
+type RedEnvelopeSelectWhereId struct{ s dbctx.Select[*RedEnvelope] }
+
+// AndId 在 id 上再加一个条件，和 WhereId 的不在同一边（一个下界、一个上界）。
+func (s RedEnvelopeSelectWhereId) AndId(op string, v int64) RedEnvelopeSelectAndId {
+	return RedEnvelopeSelectAndId{s.s.And(op, v)}
+}
+
+// OrderById 按 id 排序。
+func (s RedEnvelopeSelectWhereId) OrderById() dbctx.Ordered[*RedEnvelope] {
+	return s.s.OrderBy("\"id\"", 0)
+}
+
+type RedEnvelopeSelectAndId struct{ s dbctx.Select[*RedEnvelope] }
+
+// OrderById 按 id 排序。
+func (s RedEnvelopeSelectAndId) OrderById() dbctx.Ordered[*RedEnvelope] {
+	return s.s.OrderBy("\"id\"", 0)
+}
+
+// WhereUid 加条件 uid op v，op 是 >、>=、<、<=。
+func (s RedEnvelopeSelect) WhereUid(op string, v int64) RedEnvelopeSelectWhereUid {
+	return RedEnvelopeSelectWhereUid{s.s.Where("\"uid\"", dirtyRedEnvelopeUid, op, v)}
+}
+
+// OrderByUid 按 uid 排序。
+func (s RedEnvelopeSelect) OrderByUid() dbctx.Ordered[*RedEnvelope] {
+	return s.s.OrderBy("\"uid\"", dirtyRedEnvelopeUid)
+}
+
+type RedEnvelopeSelectWhereUid struct{ s dbctx.Select[*RedEnvelope] }
+
+// AndUid 在 uid 上再加一个条件，和 WhereUid 的不在同一边（一个下界、一个上界）。
+func (s RedEnvelopeSelectWhereUid) AndUid(op string, v int64) RedEnvelopeSelectAndUid {
+	return RedEnvelopeSelectAndUid{s.s.And(op, v)}
+}
+
+// OrderByUid 按 uid 排序。
+func (s RedEnvelopeSelectWhereUid) OrderByUid() dbctx.Ordered[*RedEnvelope] {
+	return s.s.OrderBy("\"uid\"", dirtyRedEnvelopeUid)
+}
+
+type RedEnvelopeSelectAndUid struct{ s dbctx.Select[*RedEnvelope] }
+
+// OrderByUid 按 uid 排序。
+func (s RedEnvelopeSelectAndUid) OrderByUid() dbctx.Ordered[*RedEnvelope] {
+	return s.s.OrderBy("\"uid\"", dirtyRedEnvelopeUid)
+}
+
+// SelectByUid 开始一条 WHERE uid = $1 的查询，用词照 SQL：接着 Where<列>(op, v)、And<列>(op, v)（可选，op 是 >、>=、<、<=）、
+// OrderBy<列>()、Desc()、Limit(n)，最后 List() 或 First() 执行。能接哪些列由索引决定，写错的链编不过。
+// 带 Limit / First 时，本事务里这张表不能有还没落库的删除（dbctx.CheckNoPendingDelete）。
+func (t redEnvelope) SelectByUid(ctx context.Context, uid int64) RedEnvelopeSelectByUid {
+	return RedEnvelopeSelectByUid{dbctx.NewSelect(ctx, &selectTableRedEnvelope, "\"uid\" = $1", dirtyRedEnvelopeUid, uid)}
+}
+
+type RedEnvelopeSelectByUid struct{ s dbctx.Select[*RedEnvelope] }
+
+// WhereActId 加条件 act_id op v，op 是 >、>=、<、<=。
+func (s RedEnvelopeSelectByUid) WhereActId(op string, v int32) RedEnvelopeSelectByUidWhereActId {
+	return RedEnvelopeSelectByUidWhereActId{s.s.Where("\"act_id\"", dirtyRedEnvelopeActId, op, v)}
+}
+
+// OrderByActId 按 act_id 排序。
+func (s RedEnvelopeSelectByUid) OrderByActId() dbctx.Ordered[*RedEnvelope] {
+	return s.s.OrderBy("\"act_id\"", dirtyRedEnvelopeActId)
+}
+
+type RedEnvelopeSelectByUidWhereActId struct{ s dbctx.Select[*RedEnvelope] }
+
+// AndActId 在 act_id 上再加一个条件，和 WhereActId 的不在同一边（一个下界、一个上界）。
+func (s RedEnvelopeSelectByUidWhereActId) AndActId(op string, v int32) RedEnvelopeSelectByUidAndActId {
+	return RedEnvelopeSelectByUidAndActId{s.s.And(op, v)}
+}
+
+// OrderByActId 按 act_id 排序。
+func (s RedEnvelopeSelectByUidWhereActId) OrderByActId() dbctx.Ordered[*RedEnvelope] {
+	return s.s.OrderBy("\"act_id\"", dirtyRedEnvelopeActId)
+}
+
+type RedEnvelopeSelectByUidAndActId struct{ s dbctx.Select[*RedEnvelope] }
+
+// OrderByActId 按 act_id 排序。
+func (s RedEnvelopeSelectByUidAndActId) OrderByActId() dbctx.Ordered[*RedEnvelope] {
+	return s.s.OrderBy("\"act_id\"", dirtyRedEnvelopeActId)
 }
 
 // DeleteById 按主键标记删除，提交前 flush 成 DELETE；找不到返回 false。

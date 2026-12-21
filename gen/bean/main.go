@@ -8,6 +8,7 @@ package main
 
 import (
 	"bytes"
+	"cmp"
 	"errors"
 	"flag"
 	"fmt"
@@ -18,6 +19,7 @@ import (
 	"path"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"text/template"
@@ -122,17 +124,28 @@ type queryMethod struct {
 	IsPrimaryKey bool
 }
 
-// orderByMethod 是给主键和每个最后一列是整数的索引生成的 ListBy<等值列>OrderBy<最后一列>：
-// 前面几列等值，最后一列的条件、排序方向、LIMIT 由调用方用 dbctx.Clause 给（dbctx.Where(">", since).Limit(n)）。
-type orderByMethod struct {
-	Name     string // ListByUidOrderBySyncSeq；没有等值列（主键、单列索引）时是 ListOrderByUid
-	Params   string // 等值列的参数，每个后面带 ", "：uid int64, ；没有等值列时为空
-	Args     string // uid
-	Where    string // 等值条件："uid" = $1，已转义成 Go 字符串内容；没有等值列时为空
-	Order    field  // 排序列
-	OrderSQL string // 排序列在 SQL 里的名字（snake_case、不带引号），只用在注释里
-	Columns  string // 等值列和排序列的 dirty 位，给 CheckPredicate；排序列是主键时为空
-	Doc      string // 方法注释里的 SQL：WHERE uid = $1 [AND sync_seq ...] ORDER BY sync_seq, id
+// selectEntry 是 Select 链的一个入口：索引前面几列等值（Select 没有等值列，SelectByUid 是 uid），
+// 下一列（Next）可以加范围条件、排序。每个普通索引 (c0, …, cn-1) 和主键 (id) 的每个 k < n 都给出一个入口和它的下一列 ck；
+// 整个索引都等值的不给（GetBy… / ListBy… 已经有了）。入口和中间类型只带索引支撑的下一步，写错的链编不过。
+type selectEntry struct {
+	Method  string // Select / SelectByUid
+	Type    string // 入口返回的类型：MailSelect / MailSelectByUid。导出：调用方能写返回半条链的函数、存进字段
+	Key     string // 等值列，逗号分隔：报方法名重复用
+	Params  string // 等值列的参数，每个前面带 ", "：, uid int64
+	Args    string // , uid
+	Where   string // 等值条件："uid" = $1，已转义成 Go 字符串内容；没有等值列时为空
+	Columns string // 等值列的 dirty 位，给 CheckPredicate；没有时为 0
+	Doc     string // 注释里的等值条件：WHERE uid = $1；没有时为空
+	Next    []selectColumn
+}
+
+// selectColumn 是入口的一个下一列：Where<列> / And<列> 给它加范围条件，OrderBy<列> 按它排序。
+type selectColumn struct {
+	Field     field
+	SQL       string // 注释里的列名：conf_id
+	Bit       string // dirty 位，给 CheckPredicate；主键是 0
+	WhereType string // Where<列> 返回的类型，只有 And<列> 和 OrderBy<列>
+	AndType   string // And<列> 返回的类型，只有 OrderBy<列>
 }
 
 type tableGen struct {
@@ -153,8 +166,8 @@ type tableGen struct {
 	InsertColumns string
 	InsertValues  string
 
-	QueryMethods   []queryMethod
-	OrderByMethods []orderByMethod
+	QueryMethods  []queryMethod
+	SelectEntries []*selectEntry
 }
 
 var tpl = template.Must(template.New("table").Parse(sourceTemplate))
@@ -195,9 +208,6 @@ func quoteIdent(s string) string {
 	return q[1 : len(q)-1]
 }
 
-// orderByTypes 是 ListBy…OrderBy… 的排序列能用的类型，和 dbctx.Integer 一致。
-var orderByTypes = map[string]bool{"int64": true, "int32": true, "int16": true, "int8": true}
-
 // supportedTypes 与 gen/ddl 的类型映射一致。
 var supportedTypes = map[string]bool{
 	"int64": true, "int32": true, "int16": true, "int8": true,
@@ -207,7 +217,7 @@ var supportedTypes = map[string]bool{
 // reservedNames 是生成代码自己用的名字：实体的内部字段，查询方法的接收者、参数和局部变量。
 var reservedNames = map[string]bool{
 	"loaded": true, "deleted": true, "detached": true, "foreign": true, "dirty": true,
-	"t": true, "o": true, "q": true, "ctx": true, "query": true, "clause": true, "args": true,
+	"t": true, "o": true, "q": true, "ctx": true, "query": true,
 }
 
 // reservedMethods 是实体上已有的方法，列的 getter 不能和它们同名。
@@ -390,11 +400,15 @@ func buildTableGen(schema *readxml.Schema, table readxml.Table) (tableGen, error
 	seen := map[string]bool{pk.Variable: true}
 	names := map[string]bool{pkQuery.Suffix: true}
 	funcs := map[string]bool{pkQuery.Func: true}
-	// 主键和每个最后一列是整数的普通索引再生成一个 ListBy<等值列>OrderBy<最后一列>（orderByMethod）。
-	// 部分索引不生成：它的常量条件要逐字写进 SQL，和 Clause 拼的条件合在一起的规则还没定。
-	pkOrderBy := gen.newOrderBy(nil, gen.PK)
-	gen.OrderByMethods = append(gen.OrderByMethods, pkOrderBy)
-	names[strings.TrimPrefix(pkOrderBy.Name, "List")] = true
+	// Select 链按主键和普通索引的前缀生成（selectEntry）。部分索引不生成：它的常量条件要逐字写进 SQL，
+	// 和链上拼的条件合在一起的规则还没定。
+	entries := map[string]*selectEntry{}
+	addSelect := func(line int, key string, cols []field) {
+		if err := gen.addSelectEntries(entries, cols); err != "" {
+			fail(line, "索引 (%s) %s", key, err)
+		}
+	}
+	addSelect(pk.Line, pk.Variable, []field{gen.PK})
 	for _, index := range table.Indexes {
 		vars := readxml.SplitTrimSpace(index.Variable)
 		var conds []readxml.Condition
@@ -456,21 +470,9 @@ func buildTableGen(schema *readxml.Schema, table readxml.Table) (tableGen, error
 		names[q.Suffix], funcs[q.Func] = true, true
 		gen.QueryMethods = append(gen.QueryMethods, q)
 
-		if conds != nil { // 部分索引不生成，没有 variable 的部分索引也没有最后一列
-			continue
+		if conds == nil {
+			addSelect(index.Line, key, indexFields)
 		}
-		last := indexFields[len(indexFields)-1]
-		if !orderByTypes[last.GoType] {
-			continue
-		}
-		m := gen.newOrderBy(indexFields[:len(indexFields)-1], last)
-		suffix := strings.TrimPrefix(m.Name, "List")
-		if names[suffix] {
-			fail(index.Line, "索引 (%s) 生成的方法名 %s 和别的查询重复", key, m.Name)
-			continue
-		}
-		names[suffix] = true
-		gen.OrderByMethods = append(gen.OrderByMethods, m)
 	}
 	return result(gen)
 }
@@ -507,48 +509,63 @@ func (gen *tableGen) newQuery(fields []field, conds []readxml.Condition, unique 
 	return q
 }
 
-// newOrderBy 生成 ListBy<eq>OrderBy<order>：eq 是等值列（$1 起编号），order 是排序列。
-// 条件列和排序列都进 CheckPredicate：按库里的旧值过滤、排序，结果会多行、漏行或排错。
-func (gen *tableGen) newOrderBy(eq []field, order field) orderByMethod {
-	var name, params, args, where, doc, columns []string
-	for i, f := range eq {
-		name = append(name, f.MethodName)
-		params = append(params, f.Name+" "+f.GoType+", ")
-		args = append(args, f.Name)
-		n := "$" + strconv.Itoa(i+1)
-		where = append(where, f.Column+" = "+n)
-		doc = append(doc, readxml.SnakeCase(f.Name)+" = "+n)
-		if !f.IsPrimaryKey {
-			columns = append(columns, "dirty"+gen.TypeName+f.MethodName)
+// addSelectEntries 把索引 cols 的每个前缀 cols[:k]（k < len(cols)）记成入口，cols[k] 记成它的下一列。
+// 不同的等值列生成同一个方法名（索引 (uid, x) 的 SelectByUidX 和列 uidX 的索引）时返回错误。
+func (gen *tableGen) addSelectEntries(entries map[string]*selectEntry, cols []field) string {
+	for k, next := range cols {
+		eq := cols[:k]
+		method := "Select"
+		var key, params, args, where, doc, columns []string
+		for i, f := range eq {
+			if i == 0 {
+				method += "By"
+			}
+			method += f.MethodName
+			key = append(key, f.Name)
+			params = append(params, ", "+f.Name+" "+f.GoType)
+			args = append(args, ", "+f.Name)
+			n := "$" + strconv.Itoa(i+1)
+			where = append(where, f.Column+" = "+n)
+			doc = append(doc, readxml.SnakeCase(f.Name)+" = "+n)
+			columns = append(columns, gen.dirtyBit(f))
+		}
+		e := entries[method]
+		switch {
+		case e == nil:
+			e = &selectEntry{
+				Method:  method,
+				Type:    gen.TypeName + method,
+				Key:     strings.Join(key, ","),
+				Params:  strings.Join(params, ""),
+				Args:    strings.Join(args, ""),
+				Where:   strings.Join(where, " AND "),
+				Columns: cmp.Or(strings.Join(columns, " | "), "0"),
+			}
+			if len(doc) > 0 {
+				e.Doc = "WHERE " + strings.Join(doc, " AND ")
+			}
+			entries[method] = e
+			gen.SelectEntries = append(gen.SelectEntries, e)
+		case e.Key != strings.Join(key, ","):
+			return fmt.Sprintf("生成的方法名 %s 和等值列 (%s) 的重复，换个列名", method, e.Key)
+		}
+		if !slices.ContainsFunc(e.Next, func(c selectColumn) bool { return c.Field.Name == next.Name }) {
+			e.Next = append(e.Next, selectColumn{
+				Field:     next,
+				SQL:       readxml.SnakeCase(next.Name),
+				Bit:       gen.dirtyBit(next),
+				WhereType: e.Type + "Where" + next.MethodName,
+				AndType:   e.Type + "And" + next.MethodName,
+			})
 		}
 	}
-	if !order.IsPrimaryKey {
-		columns = append(columns, "dirty"+gen.TypeName+order.MethodName)
-	}
-	m := orderByMethod{
-		Name:    "List",
-		Params:  strings.Join(params, ""),
-		Args:    strings.Join(args, ", "),
-		Where:   strings.Join(where, " AND "),
-		Order:   order,
-		Columns: strings.Join(columns, " | "),
-	}
-	if len(eq) > 0 {
-		m.Name += "By" + strings.Join(name, "")
-	}
-	m.Name += "OrderBy" + order.MethodName
+	return ""
+}
 
-	col, pk := readxml.SnakeCase(order.Name), readxml.SnakeCase(gen.PK.Name)
-	m.OrderSQL = col
-	bound := col + " >/>=/</<= ..."
-	orderBy := col
-	if !order.IsPrimaryKey {
-		orderBy += ", " + pk
+// dirtyBit 是列给 CheckPredicate 的 dirty 位；主键不能改，是 0。
+func (gen *tableGen) dirtyBit(f field) string {
+	if f.IsPrimaryKey {
+		return "0"
 	}
-	if len(doc) > 0 {
-		m.Doc = "WHERE " + strings.Join(doc, " AND ") + " [AND " + bound + "] ORDER BY " + orderBy
-	} else {
-		m.Doc = "[WHERE " + bound + "] ORDER BY " + orderBy
-	}
-	return m
+	return "dirty" + gen.TypeName + f.MethodName
 }

@@ -136,8 +136,8 @@ b.SetTotal(42)
 | 事务里再开事务（`Procedure` / `WithTx` 嵌套） | 返回 `ErrNestedTransaction`，内层不执行 |
 | 改事务外查出来的实体，或者改已经结束的事务里的实体 | `SetXxx` / `Delete` panic：实体已脱离事务，改了也不会落库 |
 | 改了查询条件列之后再按这些列查同一张表 | panic（见 2.3） |
-| 删了某张表的行、还没落库，再带 LIMIT 查这张表（`ListBy…OrderBy…` 的 `dbctx.Clause.Limit`） | panic（见 2.3） |
-| `dbctx.Where` / `And` 用了 `>`、`>=`、`<`、`<=` 以外的运算符，重复给下界或上界，`Limit` 的 n 不大于 0 | panic |
+| 删了某张表的行、还没落库，再带 LIMIT 查这张表（Select 链的 `Limit` / `First`） | panic（见 2.3） |
+| Select 链的 `Where<列>` / `And<列>` 用了 `>`、`>=`、`<`、`<=` 以外的运算符（包括 `=`），`Where` 和 `And` 在同一边，`Limit` 的 n 不大于 0 | panic；链的其余写错（列不在索引里、少了 `OrderBy`、`Limit` 后接 `First` 等）编译不过 |
 | 改声明了 `lock` 的表的行，却没有持有保护这一行的锁 | `SetXxx` / `Delete` panic（见 2.8） |
 | 事务外调用 `Insert` / `dbctx.AfterCommit` / `dbctx.AfterRollback` | panic |
 | 既不在事务里也不在 `dbpool.Query` 里调用 `GetByXxx` / `ListByXxx` / `GetAll` | panic |
@@ -263,7 +263,7 @@ Procedure(ctx, ProcedureOptions{Lock: AdvisoryLock2(ns, id)}, fn)      // 双 in
 | `GetByYyy` | **unique 索引**查询（`index unique="true"`） |
 | `ListByYyy` | **非 unique 索引**查询，返回 `[]*Xxx` |
 | `List<Method>`，unique 时 `Get<Method>` | **部分索引**查询（`index where="..." method="..."`），参数是 `variable` 里的列，条件常量写死在 SQL 里 |
-| `ListBy<等值列>OrderBy<最后一列>`，没有等值列时 `ListOrderBy<列>` | 主键和每个**最后一列是整数**的普通索引（unique 和非 unique 都有）各一个，见下文 |
+| `Select` / `SelectBy<等值列>` | 范围、排序、LIMIT 查询的入口（Select 链），按主键和普通索引的前缀生成，见下文 |
 | `GetAll` | 全表，返回 `[]*Xxx`。不分页：事务里的 `GetAll` 会把每一行都登记进身份表、拍一份快照，只用在小表上（配置、全服邮件），大表用索引查询 |
 | `SetXxx` / `Xxx()` | 写入（值没变不置脏位；实体脱离事务时 panic）/ 读取 |
 | `Delete()` / `IsDeleted()` | 标记删除 / 查询删除状态 |
@@ -271,21 +271,24 @@ Procedure(ctx, ProcedureOptions{Lock: AdvisoryLock2(ns, id)}, fn)      // 双 in
 | `TableName()` / `Identity()` / `FlushStmt()` / `FlushDone()` / `DirtyColumns()` / `SnapshotState()` / `RestoreState()` / `Detach()` | 实现 `dbctx.Flusher`，供运行时使用 |
 | `LockKey()` / `MarkForeign()` | 只有写了 `lock` 的表才有，实现 `dbctx.Owned`（2.8）；`SetXxx` / `Delete` 先检查 `foreign` |
 
-`ListBy<等值列>OrderBy<最后一列>`：索引前面几列按等值查，按最后一列、再按主键排序，最后一列的条件、方向和行数由调用方用 `dbctx.Clause` 给，用词照 SQL：
+Select 链：索引前面几列等值，下一列加范围条件、排序、LIMIT。用词照 SQL，写错的链编译不过：
 
 ```go
-ptable.ScheduleTable.ListByUidOrderBySyncSeq(ctx, uid, dbctx.Where(">", since).Limit(n)) // AND sync_seq > $2 ORDER BY sync_seq, id LIMIT $3
-ptable.SummaryTable.ListByUidOrderByTime(ctx, uid, dbctx.Where(">", start).And("<=", end))
-ptable.ScheduleTable.ListByUidOrderByStart(ctx, uid, dbctx.Clause[int64]{})             // 不加条件，只排序
-ptable.EventTable.ListByPlayerIdOrderBySeq(ctx, pid, dbctx.Desc[int64]().Limit(n))       // 最新的 n 条
-ptable.UserTable.ListOrderById(ctx, dbctx.Where(">", lastID).Limit(1000))                 // 按主键分批扫全表
+ptable.ScheduleTable.SelectByUid(ctx, uid).WhereSyncSeq(">", since).OrderBySyncSeq().Limit(n).List() // WHERE uid = $1 AND sync_seq > $2 ORDER BY sync_seq, id LIMIT $3
+ptable.SummaryTable.SelectByUid(ctx, uid).WhereTime(">", start).AndTime("<=", end).OrderByTime().List()
+ptable.ScheduleTable.SelectByUid(ctx, uid).OrderByStart().List()                // 不加条件，只排序
+ptable.EventTable.SelectByPlayerId(ctx, pid).OrderBySeq().Desc().Limit(n).List() // 最新的 n 条
+ptable.EventTable.SelectByPlayerId(ctx, pid).OrderBySeq().Desc().First()         // 最新的一条，查不到 nil
+ptable.UserTable.Select(ctx).WhereId(">", lastID).OrderById().Limit(1000).List() // 按主键分批扫全表
 ```
 
-- pdb.xml 不用写任何东西：pdb.xml 只描述表，查询的条件在调用处给。部分索引、最后一列不是整数的索引不生成。
-- 运算符只有 `>`、`>=`、`<`、`<=`（等值查询用 `GetByXxx` / `ListByXxx`），最多一个下界、一个上界；写错当场 panic（2.7）。SQL 的等值部分是生成的常量，条件、`DESC`、`LIMIT` 由 `Clause.Query` 拼，列名都来自生成器，运算符只有这四个，没有调用方传进来的文字。
+- pdb.xml 不用写任何东西：pdb.xml 只描述表，查询的条件在调用处给。更复杂的查询照旧手写 SQL（`ext_*.go`）。
+- 入口：主键 (id) 和每个普通索引 (c0, …, cn-1) 的每个前缀 c0…ck-1（k < n）一个入口，`k = 0` 是 `Select(ctx)`，否则 `SelectBy<c0…ck-1>(ctx, …)`，参数是这几列的等值；入口的下一列是 ck，几个索引前缀相同时一个入口有几个下一列。整个索引都等值的不生成（唯一索引用 `GetByXxx`，非唯一用 `ListByXxx`）；部分索引不生成。列的类型不限。
+- 每一步是生成的一个类型，只带合法的下一步：入口上是下一列的 `Where<列>(op, v)` 和 `OrderBy<列>()`；`Where<列>` 之后只有同一列的 `And<列>(op, v)` 和 `OrderBy<列>()`；`And<列>` 之后只有 `OrderBy<列>()`。`OrderBy<列>` 返回 `dbctx.Ordered[*Xxx]`：`Desc()`、`Limit(n)`、`List()`、`First()`；`Desc` 之后没有 `Desc`，`Limit` 之后只有 `List`（`First` 自己就是 `LIMIT 1`）。`v` 的类型是列的类型，字面量直接写。所以列不在索引里、范围加在等值列上、按别的列排、少了 `OrderBy`、`Limit` 后接 `First` 这些都编译不过（`ptable/select_misuse_test.go` 守着）。中间类型导出（`MailSelectByUid` 这样），调用方能写返回半条链的函数。
+- 编译期查不出来、运行时 panic 的只有：运算符不是 `>`、`>=`、`<`、`<=`（等值写在 `SelectBy…` 的参数里），`Where` 和 `And` 在同一边，`Limit(n ≤ 0)`。SQL 的等值部分是生成的常量，范围、`DESC`、`LIMIT` 由 `dbctx.Select` 拼，列名都来自生成器，运算符只有这四个，没有调用方传进来的文字。
 - 补主键当第二排序列，排序列有相同值时顺序也确定；`Desc` 两列一起倒序。排序列就是主键时只排一列。PostgreSQL 在 (uid, col) 索引上走 Index Scan 加 Incremental Sort（只在相同值之间排），带 LIMIT 时读的行数和 LIMIT 相当；行数少、没有 LIMIT 时规划器也可能选 Bitmap Scan 再排序，排的只是查出来的这些行。
-- 等值列和排序列（不含主键）进 `CheckPredicate`；带 `Limit` 时还要过 `CheckNoPendingDelete`（2.3）。
-- 每个整数结尾的索引多一个方法，有的用不上（比如按状态值排序）。没用上的方法只是多几行生成代码。
+- 等值列和排序列（不含主键）进 `CheckPredicate`；带 `Limit` / `First` 时还要过 `CheckNoPendingDelete`（2.3）。
+- 每个索引前缀都生成，有的用不上（比如按状态值排序）。没用上的只是多几行生成代码。入口方法名重复时（索引 (uid, x, y) 的 `SelectByUidX` 和列 `uidX` 上的索引）生成时报错。
 
 改 `unique` 会改变生成的 API 形态（单行 ↔ 列表）。列表查询返回的元素在事务内都会登记进身份表；再对同一行单独 `GetById` 会返回列表里的同一个指针，不会产生第二个对象。
 
@@ -299,7 +302,7 @@ genbeans 给每张表生成 `<genOutput>/<表名>.pdb.go`。`genOutput` 相对 p
 
 - 主键必须是 `int64` 且 `autoIncrement="true"`（身份表、`Insert` 回填、`GetById` 缓存都按它实现）；
 - 除主键外至少一列，最多 64 列（`dirty` 是 `uint64` 位掩码）；
-- 列名是小写字母开头的 Go 标识符，不能是 Go 关键字（`type` 换成 `typ` / `kind`），不能和生成代码的内部名字冲突（`loaded`、`deleted`、`detached`、`dirty`、`t`、`o`、`q`、`ctx`、`query`、`clause`、`args`，以及 `tableName`、`delete` 这类和实体方法同名的列）；
+- 列名是小写字母开头的 Go 标识符，不能是 Go 关键字（`type` 换成 `typ` / `kind`），不能和生成代码的内部名字冲突（`loaded`、`deleted`、`detached`、`dirty`、`t`、`o`、`q`、`ctx`、`query`，以及 `tableName`、`delete` 这类和实体方法同名的列）；
 - 类型只能是 `int64` / `int32` / `int16` / `int8` / `string` / `bool` / `float32` / `float64`；
 - `lock` 必须是 bean 里的 int64 变量（2.8）；列名也不能是 `foreign`、`lockKey`、`markForeign`（和归属检查的字段、方法冲突）；
 - 同一组列只能有一个索引，也不能和主键相同；一个 bean 只能映射一张表。
@@ -325,12 +328,12 @@ genddl 的输出包在 `BEGIN; ... COMMIT;` 里（PostgreSQL 的 DDL 是事务�
 
 ## 7. 变更记录
 
-### 2026-12-21 生成 ListBy…OrderBy…：索引上的范围、排序、LIMIT 查询
+### 2026-12-21 生成 Select 链：索引上的范围、排序、LIMIT 查询
 
-- **改了什么**：生成器给主键和每个最后一列是整数的普通索引多生成一个 `ListBy<等值列>OrderBy<最后一列>`（没有等值列时 `ListOrderBy<列>`），最后一列的条件、方向、行数用新增的 `dbctx.Clause[T]`（`dbctx.Where` / `And` / `Desc` / `Limit`）在调用时给。新增 `dbctx.CheckNoPendingDelete`：带 LIMIT 的查询在本事务有这张表还没落库的删除时 panic。`clause`、`args` 成了生成代码的内部名字，不能再当列名。
-- **为什么**：用的项目手写了一批"某个序号之后"、"一段时间之内"、"按某列排序"的查询（expservergo `ext_sync.go` 的 6 个函数，十几处调用），每条都要自己记得写 `CheckPredicate`。查询条件不写进 pdb.xml（pdb.xml 只描述表），条件的用词照 SQL。过程和否决的写法见 [tasks/2026-12-21-range-query.md](tasks/2026-12-21-range-query.md)。
-- **影响范围**：重新生成后 `ptable` 只多出方法，现有方法不变；pdb.xml、`readxml`、`gen/ddl` 不变。`CheckNoPendingDelete` 只由新方法调用，现有查询的行为不变。列名是 `clause`、`args` 的 schema 重新生成会报错。
-- **验证状态**：`go vet`、`PDBGEN_REQUIRE_DB=1 go test ./...`、`CGO_ENABLED=1 PDBGEN_REQUIRE_DB=1 go test -race ./...` 在本地 PG 18 直连通过；新增 `dbctx/clause_test.go`（9 种边界组合 × DESC × LIMIT、误用 panic）、`TestGenerateTableOrderBy`、`dbpool/orderby_test.go`。用 PG 18 在 15 万行的临时表上 EXPLAIN 过每种 SQL（结果在任务日志里）。expservergo 换成生成方法后编译、vet（含 integration tag）、受影响包的单元测试通过。
+- **改了什么**：生成器按主键和普通索引的前缀生成 `Select(ctx)` / `SelectBy<等值列>(ctx, …)` 入口和每一步的类型（`Where<列>`、`And<列>`、`OrderBy<列>`），`dbctx` 新增 `Select` / `Ordered` / `Descending` / `Limited`（`Desc`、`Limit`、`List`、`First`）和 `CheckNoPendingDelete`：带 LIMIT 的查询在本事务有这张表还没落库的删除时 panic。
+- **为什么**：用的项目手写了一批"某个序号之后"、"一段时间之内"、"按某列排序"的查询（expservergo `ext_sync.go` 的 6 个函数，十几处调用），每条都要自己记得写 `CheckPredicate`。查询条件不写进 pdb.xml（pdb.xml 只描述表），用词照 SQL，写错尽量在编译期报。过程和否决的写法（pdb.xml 里写查询、`dbctx.Clause` 参数、可选参数）见 [tasks/2026-12-21-range-query.md](tasks/2026-12-21-range-query.md)。
+- **影响范围**：重新生成后 `ptable` 只多出方法和类型，现有方法不变；pdb.xml、`readxml`、`gen/ddl` 不变。`CheckNoPendingDelete` 只由 Select 链调用，现有查询的行为不变。入口方法名重复的 schema 重新生成会报错。
+- **验证状态**：`go vet`、`PDBGEN_REQUIRE_DB=1 go test ./...`、`CGO_ENABLED=1 PDBGEN_REQUIRE_DB=1 go test -race ./...` 在本地 PG 18 直连通过；新增 `dbctx/select_test.go`（9 种范围组合 × DESC × LIMIT、分支、误用 panic）、`TestGenerateTableSelect`、`ptable/select_misuse_test.go`（十种写错的链编不过）、`dbpool/select_test.go`。SQL 和第一版 `ListBy…OrderBy…` 相同，用 PG 18 在 15 万行的临时表上 EXPLAIN 过（结果在任务日志里）。
 - **未验证**：经过 pgBouncer 的执行计划；expservergo 的 integration 测试（要连它的本地库）。
 
 ### 2026-12-09 SQL 日志改用 pgx tracer

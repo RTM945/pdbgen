@@ -262,29 +262,118 @@ func (t mail) ListByUidConfId(ctx context.Context, uid int64, confId int32) []*M
 	return t.queryUidConfId(ctx, dbctx.ReaderFromCtx(ctx, DBName), uid, confId)
 }
 
-// ListOrderById 查 [WHERE id >/>=/</<= ...] ORDER BY id [DESC] [LIMIT n]。
-// clause 给 id 的条件、方向和行数上限，用词照 SQL：dbctx.Where(">", v).And("<=", w).Desc().Limit(n)，
-// 零值 dbctx.Clause[int64]{} 表示不加条件。带 LIMIT 时，本事务里这张表不能有还没落库的删除（dbctx.CheckNoPendingDelete）。
-func (t mail) ListOrderById(ctx context.Context, clause dbctx.Clause[int64]) []*Mail {
-	q := dbctx.ReaderFromCtx(ctx, DBName)
-	if clause.HasLimit() {
-		dbctx.CheckNoPendingDelete(ctx, "user_mail")
-	}
-	query, args := clause.Query(selectAllMail, "", "\"id\"", "\"id\"")
-	return dbctx.QueryList(ctx, q, query, scanMail, args...)
+// selectTableMail 是 Select 链用的表信息。
+var selectTableMail = dbctx.SelectTable[*Mail]{
+	Table:  "user_mail",
+	DBName: DBName,
+	Head:   selectAllMail,
+	PK:     "\"id\"",
+	Scan:   scanMail,
 }
 
-// ListByUidOrderByConfId 查 WHERE uid = $1 [AND conf_id >/>=/</<= ...] ORDER BY conf_id, id [DESC] [LIMIT n]。
-// clause 给 conf_id 的条件、方向和行数上限，用词照 SQL：dbctx.Where(">", v).And("<=", w).Desc().Limit(n)，
-// 零值 dbctx.Clause[int32]{} 表示不加条件。带 LIMIT 时，本事务里这张表不能有还没落库的删除（dbctx.CheckNoPendingDelete）。
-func (t mail) ListByUidOrderByConfId(ctx context.Context, uid int64, clause dbctx.Clause[int32]) []*Mail {
-	q := dbctx.ReaderFromCtx(ctx, DBName)
-	dbctx.CheckPredicate(ctx, "user_mail", dirtyMailUid|dirtyMailConfId)
-	if clause.HasLimit() {
-		dbctx.CheckNoPendingDelete(ctx, "user_mail")
-	}
-	query, args := clause.Query(selectAllMail, "\"uid\" = $1", "\"conf_id\"", "\"id\"", uid)
-	return dbctx.QueryList(ctx, q, query, scanMail, args...)
+// Select 开始一条查询，用词照 SQL：接着 Where<列>(op, v)、And<列>(op, v)（可选，op 是 >、>=、<、<=）、
+// OrderBy<列>()、Desc()、Limit(n)，最后 List() 或 First() 执行。能接哪些列由索引决定，写错的链编不过。
+// 带 Limit / First 时，本事务里这张表不能有还没落库的删除（dbctx.CheckNoPendingDelete）。
+func (t mail) Select(ctx context.Context) MailSelect {
+	return MailSelect{dbctx.NewSelect(ctx, &selectTableMail, "", 0)}
+}
+
+type MailSelect struct{ s dbctx.Select[*Mail] }
+
+// WhereId 加条件 id op v，op 是 >、>=、<、<=。
+func (s MailSelect) WhereId(op string, v int64) MailSelectWhereId {
+	return MailSelectWhereId{s.s.Where("\"id\"", 0, op, v)}
+}
+
+// OrderById 按 id 排序。
+func (s MailSelect) OrderById() dbctx.Ordered[*Mail] {
+	return s.s.OrderBy("\"id\"", 0)
+}
+
+type MailSelectWhereId struct{ s dbctx.Select[*Mail] }
+
+// AndId 在 id 上再加一个条件，和 WhereId 的不在同一边（一个下界、一个上界）。
+func (s MailSelectWhereId) AndId(op string, v int64) MailSelectAndId {
+	return MailSelectAndId{s.s.And(op, v)}
+}
+
+// OrderById 按 id 排序。
+func (s MailSelectWhereId) OrderById() dbctx.Ordered[*Mail] {
+	return s.s.OrderBy("\"id\"", 0)
+}
+
+type MailSelectAndId struct{ s dbctx.Select[*Mail] }
+
+// OrderById 按 id 排序。
+func (s MailSelectAndId) OrderById() dbctx.Ordered[*Mail] {
+	return s.s.OrderBy("\"id\"", 0)
+}
+
+// WhereUid 加条件 uid op v，op 是 >、>=、<、<=。
+func (s MailSelect) WhereUid(op string, v int64) MailSelectWhereUid {
+	return MailSelectWhereUid{s.s.Where("\"uid\"", dirtyMailUid, op, v)}
+}
+
+// OrderByUid 按 uid 排序。
+func (s MailSelect) OrderByUid() dbctx.Ordered[*Mail] {
+	return s.s.OrderBy("\"uid\"", dirtyMailUid)
+}
+
+type MailSelectWhereUid struct{ s dbctx.Select[*Mail] }
+
+// AndUid 在 uid 上再加一个条件，和 WhereUid 的不在同一边（一个下界、一个上界）。
+func (s MailSelectWhereUid) AndUid(op string, v int64) MailSelectAndUid {
+	return MailSelectAndUid{s.s.And(op, v)}
+}
+
+// OrderByUid 按 uid 排序。
+func (s MailSelectWhereUid) OrderByUid() dbctx.Ordered[*Mail] {
+	return s.s.OrderBy("\"uid\"", dirtyMailUid)
+}
+
+type MailSelectAndUid struct{ s dbctx.Select[*Mail] }
+
+// OrderByUid 按 uid 排序。
+func (s MailSelectAndUid) OrderByUid() dbctx.Ordered[*Mail] {
+	return s.s.OrderBy("\"uid\"", dirtyMailUid)
+}
+
+// SelectByUid 开始一条 WHERE uid = $1 的查询，用词照 SQL：接着 Where<列>(op, v)、And<列>(op, v)（可选，op 是 >、>=、<、<=）、
+// OrderBy<列>()、Desc()、Limit(n)，最后 List() 或 First() 执行。能接哪些列由索引决定，写错的链编不过。
+// 带 Limit / First 时，本事务里这张表不能有还没落库的删除（dbctx.CheckNoPendingDelete）。
+func (t mail) SelectByUid(ctx context.Context, uid int64) MailSelectByUid {
+	return MailSelectByUid{dbctx.NewSelect(ctx, &selectTableMail, "\"uid\" = $1", dirtyMailUid, uid)}
+}
+
+type MailSelectByUid struct{ s dbctx.Select[*Mail] }
+
+// WhereConfId 加条件 conf_id op v，op 是 >、>=、<、<=。
+func (s MailSelectByUid) WhereConfId(op string, v int32) MailSelectByUidWhereConfId {
+	return MailSelectByUidWhereConfId{s.s.Where("\"conf_id\"", dirtyMailConfId, op, v)}
+}
+
+// OrderByConfId 按 conf_id 排序。
+func (s MailSelectByUid) OrderByConfId() dbctx.Ordered[*Mail] {
+	return s.s.OrderBy("\"conf_id\"", dirtyMailConfId)
+}
+
+type MailSelectByUidWhereConfId struct{ s dbctx.Select[*Mail] }
+
+// AndConfId 在 conf_id 上再加一个条件，和 WhereConfId 的不在同一边（一个下界、一个上界）。
+func (s MailSelectByUidWhereConfId) AndConfId(op string, v int32) MailSelectByUidAndConfId {
+	return MailSelectByUidAndConfId{s.s.And(op, v)}
+}
+
+// OrderByConfId 按 conf_id 排序。
+func (s MailSelectByUidWhereConfId) OrderByConfId() dbctx.Ordered[*Mail] {
+	return s.s.OrderBy("\"conf_id\"", dirtyMailConfId)
+}
+
+type MailSelectByUidAndConfId struct{ s dbctx.Select[*Mail] }
+
+// OrderByConfId 按 conf_id 排序。
+func (s MailSelectByUidAndConfId) OrderByConfId() dbctx.Ordered[*Mail] {
+	return s.s.OrderBy("\"conf_id\"", dirtyMailConfId)
 }
 
 // DeleteById 按主键标记删除，提交前 flush 成 DELETE；找不到返回 false。

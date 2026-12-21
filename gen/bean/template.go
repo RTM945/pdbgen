@@ -186,22 +186,56 @@ func (t {{ $.ReceiverName }}) Get{{ .Suffix }}(ctx context.Context, {{ .Params }
 }
 {{ end }}
 {{- end }}
-{{- range .OrderByMethods }}
-// {{ .Name }} 查 {{ .Doc }} [DESC] [LIMIT n]。
-// clause 给 {{ .OrderSQL }} 的条件、方向和行数上限，用词照 SQL：dbctx.Where(">", v).And("<=", w).Desc().Limit(n)，
-// 零值 dbctx.Clause[{{ .Order.GoType }}]{} 表示不加条件。带 LIMIT 时，本事务里这张表不能有还没落库的删除（dbctx.CheckNoPendingDelete）。
-func (t {{ $.ReceiverName }}) {{ .Name }}(ctx context.Context, {{ .Params }}clause dbctx.Clause[{{ .Order.GoType }}]) []*{{ $.TypeName }} {
-	q := dbctx.ReaderFromCtx(ctx, DBName)
-{{- if .Columns }}
-	dbctx.CheckPredicate(ctx, "{{ $.TableName }}", {{ .Columns }})
-{{- end }}
-	if clause.HasLimit() {
-		dbctx.CheckNoPendingDelete(ctx, "{{ $.TableName }}")
-	}
-	query, args := clause.Query(selectAll{{ $.TypeName }}, "{{ .Where }}", "{{ .Order.Column }}", "{{ $.PK.Column }}"{{ if .Args }}, {{ .Args }}{{ end }})
-	return dbctx.QueryList(ctx, q, query, scan{{ $.TypeName }}, args...)
+{{- if .SelectEntries }}
+// selectTable{{ .TypeName }} 是 Select 链用的表信息。
+var selectTable{{ .TypeName }} = dbctx.SelectTable[*{{ .TypeName }}]{
+	Table:  "{{ .TableName }}",
+	DBName: DBName,
+	Head:   selectAll{{ .TypeName }},
+	PK:     "{{ .PK.Column }}",
+	Scan:   scan{{ .TypeName }},
 }
 {{ end }}
+{{- range $e := .SelectEntries }}
+// {{ .Method }} 开始一条{{ if .Doc }} {{ .Doc }} 的{{ end }}查询，用词照 SQL：接着 Where<列>(op, v)、And<列>(op, v)（可选，op 是 >、>=、<、<=）、
+// OrderBy<列>()、Desc()、Limit(n)，最后 List() 或 First() 执行。能接哪些列由索引决定，写错的链编不过。
+// 带 Limit / First 时，本事务里这张表不能有还没落库的删除（dbctx.CheckNoPendingDelete）。
+func (t {{ $.ReceiverName }}) {{ .Method }}(ctx context.Context{{ .Params }}) {{ .Type }} {
+	return {{ .Type }}{dbctx.NewSelect(ctx, &selectTable{{ $.TypeName }}, "{{ .Where }}", {{ .Columns }}{{ .Args }})}
+}
+
+type {{ .Type }} struct{ s dbctx.Select[*{{ $.TypeName }}] }
+{{ range .Next }}
+// Where{{ .Field.MethodName }} 加条件 {{ .SQL }} op v，op 是 >、>=、<、<=。
+func (s {{ $e.Type }}) Where{{ .Field.MethodName }}(op string, v {{ .Field.GoType }}) {{ .WhereType }} {
+	return {{ .WhereType }}{s.s.Where("{{ .Field.Column }}", {{ .Bit }}, op, v)}
+}
+
+// OrderBy{{ .Field.MethodName }} 按 {{ .SQL }} 排序。
+func (s {{ $e.Type }}) OrderBy{{ .Field.MethodName }}() dbctx.Ordered[*{{ $.TypeName }}] {
+	return s.s.OrderBy("{{ .Field.Column }}", {{ .Bit }})
+}
+
+type {{ .WhereType }} struct{ s dbctx.Select[*{{ $.TypeName }}] }
+
+// And{{ .Field.MethodName }} 在 {{ .SQL }} 上再加一个条件，和 Where{{ .Field.MethodName }} 的不在同一边（一个下界、一个上界）。
+func (s {{ .WhereType }}) And{{ .Field.MethodName }}(op string, v {{ .Field.GoType }}) {{ .AndType }} {
+	return {{ .AndType }}{s.s.And(op, v)}
+}
+
+// OrderBy{{ .Field.MethodName }} 按 {{ .SQL }} 排序。
+func (s {{ .WhereType }}) OrderBy{{ .Field.MethodName }}() dbctx.Ordered[*{{ $.TypeName }}] {
+	return s.s.OrderBy("{{ .Field.Column }}", {{ .Bit }})
+}
+
+type {{ .AndType }} struct{ s dbctx.Select[*{{ $.TypeName }}] }
+
+// OrderBy{{ .Field.MethodName }} 按 {{ .SQL }} 排序。
+func (s {{ .AndType }}) OrderBy{{ .Field.MethodName }}() dbctx.Ordered[*{{ $.TypeName }}] {
+	return s.s.OrderBy("{{ .Field.Column }}", {{ .Bit }})
+}
+{{ end }}
+{{- end }}
 // DeleteBy{{ .PK.MethodName }} 按主键标记删除，提交前 flush 成 DELETE；找不到返回 false。
 func (t {{ .ReceiverName }}) DeleteBy{{ .PK.MethodName }}(ctx context.Context, {{ .PK.Name }} int64) bool {
 	o := t.GetBy{{ .PK.MethodName }}(ctx, {{ .PK.Name }})
