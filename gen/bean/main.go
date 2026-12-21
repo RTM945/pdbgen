@@ -122,6 +122,19 @@ type queryMethod struct {
 	IsPrimaryKey bool
 }
 
+// orderByMethod 是给主键和每个最后一列是整数的索引生成的 ListBy<等值列>OrderBy<最后一列>：
+// 前面几列等值，最后一列的条件、排序方向、LIMIT 由调用方用 dbctx.Clause 给（dbctx.Where(">", since).Limit(n)）。
+type orderByMethod struct {
+	Name     string // ListByUidOrderBySyncSeq；没有等值列（主键、单列索引）时是 ListOrderByUid
+	Params   string // 等值列的参数，每个后面带 ", "：uid int64, ；没有等值列时为空
+	Args     string // uid
+	Where    string // 等值条件："uid" = $1，已转义成 Go 字符串内容；没有等值列时为空
+	Order    field  // 排序列
+	OrderSQL string // 排序列在 SQL 里的名字（snake_case、不带引号），只用在注释里
+	Columns  string // 等值列和排序列的 dirty 位，给 CheckPredicate；排序列是主键时为空
+	Doc      string // 方法注释里的 SQL：WHERE uid = $1 [AND sync_seq ...] ORDER BY sync_seq, id
+}
+
 type tableGen struct {
 	Package       string
 	DBCtx         string // dbctx 的导入路径
@@ -140,7 +153,8 @@ type tableGen struct {
 	InsertColumns string
 	InsertValues  string
 
-	QueryMethods []queryMethod
+	QueryMethods   []queryMethod
+	OrderByMethods []orderByMethod
 }
 
 var tpl = template.Must(template.New("table").Parse(sourceTemplate))
@@ -181,6 +195,9 @@ func quoteIdent(s string) string {
 	return q[1 : len(q)-1]
 }
 
+// orderByTypes 是 ListBy…OrderBy… 的排序列能用的类型，和 dbctx.Integer 一致。
+var orderByTypes = map[string]bool{"int64": true, "int32": true, "int16": true, "int8": true}
+
 // supportedTypes 与 gen/ddl 的类型映射一致。
 var supportedTypes = map[string]bool{
 	"int64": true, "int32": true, "int16": true, "int8": true,
@@ -190,7 +207,7 @@ var supportedTypes = map[string]bool{
 // reservedNames 是生成代码自己用的名字：实体的内部字段，查询方法的接收者、参数和局部变量。
 var reservedNames = map[string]bool{
 	"loaded": true, "deleted": true, "detached": true, "foreign": true, "dirty": true,
-	"t": true, "o": true, "q": true, "ctx": true, "query": true,
+	"t": true, "o": true, "q": true, "ctx": true, "query": true, "clause": true, "args": true,
 }
 
 // reservedMethods 是实体上已有的方法，列的 getter 不能和它们同名。
@@ -373,6 +390,11 @@ func buildTableGen(schema *readxml.Schema, table readxml.Table) (tableGen, error
 	seen := map[string]bool{pk.Variable: true}
 	names := map[string]bool{pkQuery.Suffix: true}
 	funcs := map[string]bool{pkQuery.Func: true}
+	// 主键和每个最后一列是整数的普通索引再生成一个 ListBy<等值列>OrderBy<最后一列>（orderByMethod）。
+	// 部分索引不生成：它的常量条件要逐字写进 SQL，和 Clause 拼的条件合在一起的规则还没定。
+	pkOrderBy := gen.newOrderBy(nil, gen.PK)
+	gen.OrderByMethods = append(gen.OrderByMethods, pkOrderBy)
+	names[strings.TrimPrefix(pkOrderBy.Name, "List")] = true
 	for _, index := range table.Indexes {
 		vars := readxml.SplitTrimSpace(index.Variable)
 		var conds []readxml.Condition
@@ -433,6 +455,22 @@ func buildTableGen(schema *readxml.Schema, table readxml.Table) (tableGen, error
 		}
 		names[q.Suffix], funcs[q.Func] = true, true
 		gen.QueryMethods = append(gen.QueryMethods, q)
+
+		if conds != nil { // 部分索引不生成，没有 variable 的部分索引也没有最后一列
+			continue
+		}
+		last := indexFields[len(indexFields)-1]
+		if !orderByTypes[last.GoType] {
+			continue
+		}
+		m := gen.newOrderBy(indexFields[:len(indexFields)-1], last)
+		suffix := strings.TrimPrefix(m.Name, "List")
+		if names[suffix] {
+			fail(index.Line, "索引 (%s) 生成的方法名 %s 和别的查询重复", key, m.Name)
+			continue
+		}
+		names[suffix] = true
+		gen.OrderByMethods = append(gen.OrderByMethods, m)
 	}
 	return result(gen)
 }
@@ -467,4 +505,50 @@ func (gen *tableGen) newQuery(fields []field, conds []readxml.Condition, unique 
 	q.Where = strings.Join(where, " AND ")
 	q.Columns = strings.Join(columns, " | ")
 	return q
+}
+
+// newOrderBy 生成 ListBy<eq>OrderBy<order>：eq 是等值列（$1 起编号），order 是排序列。
+// 条件列和排序列都进 CheckPredicate：按库里的旧值过滤、排序，结果会多行、漏行或排错。
+func (gen *tableGen) newOrderBy(eq []field, order field) orderByMethod {
+	var name, params, args, where, doc, columns []string
+	for i, f := range eq {
+		name = append(name, f.MethodName)
+		params = append(params, f.Name+" "+f.GoType+", ")
+		args = append(args, f.Name)
+		n := "$" + strconv.Itoa(i+1)
+		where = append(where, f.Column+" = "+n)
+		doc = append(doc, readxml.SnakeCase(f.Name)+" = "+n)
+		if !f.IsPrimaryKey {
+			columns = append(columns, "dirty"+gen.TypeName+f.MethodName)
+		}
+	}
+	if !order.IsPrimaryKey {
+		columns = append(columns, "dirty"+gen.TypeName+order.MethodName)
+	}
+	m := orderByMethod{
+		Name:    "List",
+		Params:  strings.Join(params, ""),
+		Args:    strings.Join(args, ", "),
+		Where:   strings.Join(where, " AND "),
+		Order:   order,
+		Columns: strings.Join(columns, " | "),
+	}
+	if len(eq) > 0 {
+		m.Name += "By" + strings.Join(name, "")
+	}
+	m.Name += "OrderBy" + order.MethodName
+
+	col, pk := readxml.SnakeCase(order.Name), readxml.SnakeCase(gen.PK.Name)
+	m.OrderSQL = col
+	bound := col + " >/>=/</<= ..."
+	orderBy := col
+	if !order.IsPrimaryKey {
+		orderBy += ", " + pk
+	}
+	if len(doc) > 0 {
+		m.Doc = "WHERE " + strings.Join(doc, " AND ") + " [AND " + bound + "] ORDER BY " + orderBy
+	} else {
+		m.Doc = "[WHERE " + bound + "] ORDER BY " + orderBy
+	}
+	return m
 }

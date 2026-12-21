@@ -262,6 +262,31 @@ func (t mail) ListByUidConfId(ctx context.Context, uid int64, confId int32) []*M
 	return t.queryUidConfId(ctx, dbctx.ReaderFromCtx(ctx, DBName), uid, confId)
 }
 
+// ListOrderById 查 [WHERE id >/>=/</<= ...] ORDER BY id [DESC] [LIMIT n]。
+// clause 给 id 的条件、方向和行数上限，用词照 SQL：dbctx.Where(">", v).And("<=", w).Desc().Limit(n)，
+// 零值 dbctx.Clause[int64]{} 表示不加条件。带 LIMIT 时，本事务里这张表不能有还没落库的删除（dbctx.CheckNoPendingDelete）。
+func (t mail) ListOrderById(ctx context.Context, clause dbctx.Clause[int64]) []*Mail {
+	q := dbctx.ReaderFromCtx(ctx, DBName)
+	if clause.HasLimit() {
+		dbctx.CheckNoPendingDelete(ctx, "user_mail")
+	}
+	query, args := clause.Query(selectAllMail, "", "\"id\"", "\"id\"")
+	return dbctx.QueryList(ctx, q, query, scanMail, args...)
+}
+
+// ListByUidOrderByConfId 查 WHERE uid = $1 [AND conf_id >/>=/</<= ...] ORDER BY conf_id, id [DESC] [LIMIT n]。
+// clause 给 conf_id 的条件、方向和行数上限，用词照 SQL：dbctx.Where(">", v).And("<=", w).Desc().Limit(n)，
+// 零值 dbctx.Clause[int32]{} 表示不加条件。带 LIMIT 时，本事务里这张表不能有还没落库的删除（dbctx.CheckNoPendingDelete）。
+func (t mail) ListByUidOrderByConfId(ctx context.Context, uid int64, clause dbctx.Clause[int32]) []*Mail {
+	q := dbctx.ReaderFromCtx(ctx, DBName)
+	dbctx.CheckPredicate(ctx, "user_mail", dirtyMailUid|dirtyMailConfId)
+	if clause.HasLimit() {
+		dbctx.CheckNoPendingDelete(ctx, "user_mail")
+	}
+	query, args := clause.Query(selectAllMail, "\"uid\" = $1", "\"conf_id\"", "\"id\"", uid)
+	return dbctx.QueryList(ctx, q, query, scanMail, args...)
+}
+
 // DeleteById 按主键标记删除，提交前 flush 成 DELETE；找不到返回 false。
 func (t mail) DeleteById(ctx context.Context, id int64) bool {
 	o := t.GetById(ctx, id)

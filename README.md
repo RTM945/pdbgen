@@ -40,6 +40,8 @@ err = dbpool.Procedure(ctx, dbpool.ProcedureOptions{Lock: dbpool.TryAdvisoryLock
 // 事务外的只读查询
 err = dbpool.Query(ctx, func(ctx context.Context) error {
     mails = ptable.UserMailTable.ListByUidConfId(ctx, uid, confID) // 同一个方法，事务里、Query 里都能调
+    // 索引的最后一列可以带范围、排序和 LIMIT：WHERE uid = $1 AND conf_id > $2 ORDER BY conf_id, id LIMIT $3
+    mails = ptable.UserMailTable.ListByUidOrderByConfId(ctx, uid, dbctx.Where(">", confID).Limit(20))
     return nil
 })
 

@@ -239,6 +239,18 @@ func (t gMMail) GetById(ctx context.Context, id int64) *GMMail {
 	return t.queryId(ctx, q, id)
 }
 
+// ListOrderById 查 [WHERE id >/>=/</<= ...] ORDER BY id [DESC] [LIMIT n]。
+// clause 给 id 的条件、方向和行数上限，用词照 SQL：dbctx.Where(">", v).And("<=", w).Desc().Limit(n)，
+// 零值 dbctx.Clause[int64]{} 表示不加条件。带 LIMIT 时，本事务里这张表不能有还没落库的删除（dbctx.CheckNoPendingDelete）。
+func (t gMMail) ListOrderById(ctx context.Context, clause dbctx.Clause[int64]) []*GMMail {
+	q := dbctx.ReaderFromCtx(ctx, DBName)
+	if clause.HasLimit() {
+		dbctx.CheckNoPendingDelete(ctx, "user_gm_mail")
+	}
+	query, args := clause.Query(selectAllGMMail, "", "\"id\"", "\"id\"")
+	return dbctx.QueryList(ctx, q, query, scanGMMail, args...)
+}
+
 // DeleteById 按主键标记删除，提交前 flush 成 DELETE；找不到返回 false。
 func (t gMMail) DeleteById(ctx context.Context, id int64) bool {
 	o := t.GetById(ctx, id)

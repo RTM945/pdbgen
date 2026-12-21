@@ -186,6 +186,22 @@ func (t {{ $.ReceiverName }}) Get{{ .Suffix }}(ctx context.Context, {{ .Params }
 }
 {{ end }}
 {{- end }}
+{{- range .OrderByMethods }}
+// {{ .Name }} 查 {{ .Doc }} [DESC] [LIMIT n]。
+// clause 给 {{ .OrderSQL }} 的条件、方向和行数上限，用词照 SQL：dbctx.Where(">", v).And("<=", w).Desc().Limit(n)，
+// 零值 dbctx.Clause[{{ .Order.GoType }}]{} 表示不加条件。带 LIMIT 时，本事务里这张表不能有还没落库的删除（dbctx.CheckNoPendingDelete）。
+func (t {{ $.ReceiverName }}) {{ .Name }}(ctx context.Context, {{ .Params }}clause dbctx.Clause[{{ .Order.GoType }}]) []*{{ $.TypeName }} {
+	q := dbctx.ReaderFromCtx(ctx, DBName)
+{{- if .Columns }}
+	dbctx.CheckPredicate(ctx, "{{ $.TableName }}", {{ .Columns }})
+{{- end }}
+	if clause.HasLimit() {
+		dbctx.CheckNoPendingDelete(ctx, "{{ $.TableName }}")
+	}
+	query, args := clause.Query(selectAll{{ $.TypeName }}, "{{ .Where }}", "{{ .Order.Column }}", "{{ $.PK.Column }}"{{ if .Args }}, {{ .Args }}{{ end }})
+	return dbctx.QueryList(ctx, q, query, scan{{ $.TypeName }}, args...)
+}
+{{ end }}
 // DeleteBy{{ .PK.MethodName }} 按主键标记删除，提交前 flush 成 DELETE；找不到返回 false。
 func (t {{ .ReceiverName }}) DeleteBy{{ .PK.MethodName }}(ctx context.Context, {{ .PK.Name }} int64) bool {
 	o := t.GetBy{{ .PK.MethodName }}(ctx, {{ .PK.Name }})

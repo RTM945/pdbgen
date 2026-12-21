@@ -214,6 +214,31 @@ func (t redEnvelope) GetByUidActId(ctx context.Context, uid int64, actId int32) 
 	return t.queryUidActId(ctx, q, uid, actId)
 }
 
+// ListOrderById 查 [WHERE id >/>=/</<= ...] ORDER BY id [DESC] [LIMIT n]。
+// clause 给 id 的条件、方向和行数上限，用词照 SQL：dbctx.Where(">", v).And("<=", w).Desc().Limit(n)，
+// 零值 dbctx.Clause[int64]{} 表示不加条件。带 LIMIT 时，本事务里这张表不能有还没落库的删除（dbctx.CheckNoPendingDelete）。
+func (t redEnvelope) ListOrderById(ctx context.Context, clause dbctx.Clause[int64]) []*RedEnvelope {
+	q := dbctx.ReaderFromCtx(ctx, DBName)
+	if clause.HasLimit() {
+		dbctx.CheckNoPendingDelete(ctx, "user_red_envelope")
+	}
+	query, args := clause.Query(selectAllRedEnvelope, "", "\"id\"", "\"id\"")
+	return dbctx.QueryList(ctx, q, query, scanRedEnvelope, args...)
+}
+
+// ListByUidOrderByActId 查 WHERE uid = $1 [AND act_id >/>=/</<= ...] ORDER BY act_id, id [DESC] [LIMIT n]。
+// clause 给 act_id 的条件、方向和行数上限，用词照 SQL：dbctx.Where(">", v).And("<=", w).Desc().Limit(n)，
+// 零值 dbctx.Clause[int32]{} 表示不加条件。带 LIMIT 时，本事务里这张表不能有还没落库的删除（dbctx.CheckNoPendingDelete）。
+func (t redEnvelope) ListByUidOrderByActId(ctx context.Context, uid int64, clause dbctx.Clause[int32]) []*RedEnvelope {
+	q := dbctx.ReaderFromCtx(ctx, DBName)
+	dbctx.CheckPredicate(ctx, "user_red_envelope", dirtyRedEnvelopeUid|dirtyRedEnvelopeActId)
+	if clause.HasLimit() {
+		dbctx.CheckNoPendingDelete(ctx, "user_red_envelope")
+	}
+	query, args := clause.Query(selectAllRedEnvelope, "\"uid\" = $1", "\"act_id\"", "\"id\"", uid)
+	return dbctx.QueryList(ctx, q, query, scanRedEnvelope, args...)
+}
+
 // DeleteById 按主键标记删除，提交前 flush 成 DELETE；找不到返回 false。
 func (t redEnvelope) DeleteById(ctx context.Context, id int64) bool {
 	o := t.GetById(ctx, id)

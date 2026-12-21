@@ -55,7 +55,7 @@ func TestGenerateTableSupportsBoolAndFloats(t *testing.T) {
 	)
 }
 
-// TestGenerateTableGuardsPredicateColumns 索引查询前检查条件列，按主键查不检查。
+// TestGenerateTableGuardsPredicateColumns 索引上的查询前检查条件列，按主键查、按主键排序不检查。
 func TestGenerateTableGuardsPredicateColumns(t *testing.T) {
 	src := generate(t, probeSchema([]readxml.Variable{
 		{Name: "uid", Type: "int64"},
@@ -63,8 +63,9 @@ func TestGenerateTableGuardsPredicateColumns(t *testing.T) {
 	}, readxml.Index{Variable: "uid, actId", Unique: true}))
 
 	mustContain(t, src, `dbctx.CheckPredicate(ctx, "probe", dirtyProbeUid|dirtyProbeActId)`)
-	if n := strings.Count(src, "dbctx.CheckPredicate("); n != 1 {
-		t.Fatalf("只有索引查询需要检查条件列，实际 %d 处", n)
+	// 索引的 GetByUidActId 和 ListByUidOrderByActId 各一处；GetById、ListOrderById 按主键查，不检查。
+	if n := strings.Count(src, "dbctx.CheckPredicate("); n != 2 {
+		t.Fatalf("只有索引查询需要检查条件列，期望 2 处，实际 %d 处", n)
 	}
 }
 
@@ -91,6 +92,51 @@ func TestGenerateTablePartialIndex(t *testing.T) {
 	// 一个查询只生成一个方法，事务内外都能调，不再有 SelectXxx。
 	if strings.Contains(src, ") Select") {
 		t.Fatal("不应该再生成 SelectXxx")
+	}
+}
+
+// TestGenerateTableOrderBy 主键、最后一列是整数的普通索引（unique 和非 unique、单列和多列）生成 ListBy…OrderBy…；
+// 最后一列不是整数的索引、部分索引不生成。等值列和排序列进 CheckPredicate，排序列是主键时不进。
+func TestGenerateTableOrderBy(t *testing.T) {
+	src := generate(t, probeSchema([]readxml.Variable{
+		{Name: "uid", Type: "int64"},
+		{Name: "syncSeq", Type: "int64"},
+		{Name: "npcId", Type: "int32"},
+		{Name: "kind", Type: "int8"},
+		{Name: "name", Type: "string"},
+		{Name: "state", Type: "int32"},
+	},
+		readxml.Index{Variable: "uid, syncSeq"},
+		readxml.Index{Variable: "uid, npcId, kind", Unique: true},
+		readxml.Index{Variable: "npcId"},
+		readxml.Index{Variable: "uid, name"},
+		readxml.Index{Variable: "uid", Where: "state=0", Method: "PendingByUid"},
+	))
+	mustContain(t, src,
+		"func (t probe) ListOrderById(ctx context.Context, clause dbctx.Clause[int64]) []*Probe {",
+		`query, args := clause.Query(selectAllProbe, "", "\"id\"", "\"id\"")`,
+
+		"func (t probe) ListByUidOrderBySyncSeq(ctx context.Context, uid int64, clause dbctx.Clause[int64]) []*Probe {",
+		`dbctx.CheckPredicate(ctx, "probe", dirtyProbeUid|dirtyProbeSyncSeq)`,
+		`query, args := clause.Query(selectAllProbe, "\"uid\" = $1", "\"sync_seq\"", "\"id\"", uid)`,
+		"// ListByUidOrderBySyncSeq 查 WHERE uid = $1 [AND sync_seq >/>=/</<= ...] ORDER BY sync_seq, id [DESC] [LIMIT n]。",
+
+		"func (t probe) ListByUidNpcIdOrderByKind(ctx context.Context, uid int64, npcId int32, clause dbctx.Clause[int8]) []*Probe {",
+		`dbctx.CheckPredicate(ctx, "probe", dirtyProbeUid|dirtyProbeNpcId|dirtyProbeKind)`,
+		`"\"uid\" = $1 AND \"npc_id\" = $2", "\"kind\"", "\"id\"", uid, npcId)`,
+
+		"func (t probe) ListOrderByNpcId(ctx context.Context, clause dbctx.Clause[int32]) []*Probe {",
+		`dbctx.CheckPredicate(ctx, "probe", dirtyProbeNpcId)`,
+
+		`dbctx.CheckNoPendingDelete(ctx, "probe")`,
+	)
+	for _, unwanted := range []string{"OrderByName(", "ListOrderByUid(", "OrderByState("} {
+		if strings.Contains(src, unwanted) {
+			t.Fatalf("不应该生成 %s:\n%s", unwanted, src)
+		}
+	}
+	if n := strings.Count(src, "dbctx.CheckNoPendingDelete("); n != 4 {
+		t.Fatalf("每个 ListBy…OrderBy… 都要在带 LIMIT 时检查待删除的行，期望 4 处，实际 %d 处", n)
 	}
 }
 
@@ -145,6 +191,11 @@ func TestBuildTableGenRejects(t *testing.T) {
 		{"lock 列不是 int64", withLock(probeSchema([]readxml.Variable{str}), "name"), "必须是 int64"},
 		{"和 foreign 字段同名", probeSchema([]readxml.Variable{{Name: "foreign", Type: "bool"}}), "内部名字冲突"},
 		{"和 LockKey 方法同名", probeSchema([]readxml.Variable{{Name: "lockKey", Type: "int64"}}), "内部名字冲突"},
+		{"和 ListBy…OrderBy… 的参数同名", probeSchema([]readxml.Variable{{Name: "clause", Type: "int64"}}), "内部名字冲突"},
+		{"和 ListBy…OrderBy… 的局部变量同名", probeSchema([]readxml.Variable{{Name: "args", Type: "int64"}}), "内部名字冲突"},
+		{"ListBy…OrderBy… 和别的查询重名", probeSchema([]readxml.Variable{
+			{Name: "uid", Type: "int64"}, {Name: "x", Type: "int64"}, {Name: "uidOrderByX", Type: "int64"},
+		}, readxml.Index{Variable: "uid, x"}, readxml.Index{Variable: "uidOrderByX"}), "方法名"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			_, err := buildTableGen(tc.schema, tc.schema.Tables[0])

@@ -55,6 +55,7 @@ pdb.xml ──readxml──┬─> gen/ddl  连库内省 → CREATE/ALTER DDL（
 生成代码对表结构的约定：
 
 - 复合索引用逗号分隔写在 `index` 的 `variable` 上（`uid,actId`）。**unique 索引生成单行查询 `GetByXxx`，非 unique 索引生成列表查询 `ListByXxx`**，主键固定是 `GetById`。改 `unique` 会改变生成的 API 形态。
+- 主键和每个最后一列是整数的普通索引还生成 `ListBy<等值列>OrderBy<最后一列>`（没有等值列时 `ListOrderBy<列>`）：前面几列等值，按最后一列再按主键排序，最后一列的条件、方向、LIMIT 在调用时用 `dbctx.Clause` 给（`dbctx.Where(">", since).And("<=", end).Desc().Limit(n)`，用词照 SQL）。pdb.xml 不写查询，范围查询不用再手写进 `ext_*.go`。带 LIMIT 时本事务有这张表还没落库的删除会 panic（`dbctx.CheckNoPendingDelete`）。规则见 [docs/design.md](docs/design.md) 第 4 节。
 - 部分索引：`<index variable="uid" where="state=0, flag=true" method="PendingByUid"/>` 生成 `ListPendingByUid`（unique 时 `Get` 前缀），`variable` 可省（索引建在主键上，查询无参数）。`where` 只支持 bool 和整数列，常量写进 SQL 而不是 `$n` 参数（否则规划器用不上部分索引）。规则见 [docs/design.md](docs/design.md) 第 4 节。
 - `<table lock="uid">`：每一行由 key 等于这一列的值的 bigint 咨询锁保护，生成的实体实现 `dbctx.Owned`，事务没持有这把锁时查出来的行只读（`SetXxx` / `Delete` panic）。归某个玩家的表都应该写，规则见 design.md 2.8。
 - 主键必须是 `int64` 且 `autoIncrement="true"`：不出现在 INSERT 的字段列表里，靠 `RETURNING id` 回填，也不参与 UPDATE。`primaryKey` 的 `start` / `step` 生成 `START WITH` / `INCREMENT BY`；只影响 identity 首次创建，已存在的 identity 不会被自动修改。
