@@ -46,12 +46,10 @@ func TestRedEnvelopeDeleteFlush(t *testing.T) {
 	}
 
 	v.FlushDone()
-	if v.IsDeleted() {
-		t.Fatal("FlushDone 后应为未加载，deleted 清零")
+	if !v.IsDeleted() {
+		t.Fatal("FlushDone 后仍然是已删除：对象带着旧主键，不能再改、再插入")
 	}
-	if stmt, _ := v.FlushStmt(); stmt != "" {
-		t.Fatalf("已删除的对象不应再产生语句，实际 %q", stmt)
-	}
+	mustPanic(t, "has been deleted", func() { v.SetTotal(9) })
 }
 
 func TestRedEnvelopeUpdateOnlyDirtyColumns(t *testing.T) {

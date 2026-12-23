@@ -49,7 +49,7 @@ func TestGoexitRollsBack(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		_ = WithTx(ctx, func(ctx context.Context) error {
+		_ = withUID(ctx, uid, func(ctx context.Context) error {
 			ptable.UserRedEnvelopeTable.GetByUidActId(ctx, uid, actId).SetTodayCount(99)
 			dbctx.AfterCommit(ctx, func(context.Context) { committed = true })
 			dbctx.AfterRollback(ctx, func(context.Context) { rolledBack = true })

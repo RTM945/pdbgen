@@ -74,6 +74,11 @@ func reopen(t *testing.T, change func(*Config)) {
 	})
 }
 
+// withUID 是持有 uid 的锁的 WithTx：user_red_envelope 声明了 lock="uid"，查出来的行要持有这把锁才能改。
+func withUID(ctx context.Context, uid int64, fn func(context.Context) error) error {
+	return Procedure(ctx, ProcedureOptions{Lock: AdvisoryLock(uid)}, fn)
+}
+
 // catchPanic 跑 fn 并返回 panic 的内容，没 panic 就返回空串。
 // panic 由 Procedure 的 defer 回滚后原样重抛，必须包住整个 WithTx 调用。
 func catchPanic(t *testing.T, fn func()) (recovered string) {
@@ -118,7 +123,7 @@ func TestSameRowReturnsSameCachedRecord(t *testing.T) {
 
 	seedRedEnvelope(t, ctx, uid, actId, 2, 3)
 
-	if err := WithTx(ctx, func(ctx context.Context) error {
+	if err := withUID(ctx, uid, func(ctx context.Context) error {
 		byIndex := ptable.UserRedEnvelopeTable.GetByUidActId(ctx, uid, actId)
 		if byIndex == nil {
 			t.Fatal("查不到准备的数据")
@@ -139,7 +144,7 @@ func TestSameRowReturnsSameCachedRecord(t *testing.T) {
 		t.Fatalf("事务失败: %v", err)
 	}
 
-	if err := WithTx(ctx, func(ctx context.Context) error {
+	if err := withUID(ctx, uid, func(ctx context.Context) error {
 		v := ptable.UserRedEnvelopeTable.GetByUidActId(ctx, uid, actId)
 		if v.TodayCount() != 11 || v.Total() != 42 {
 			t.Fatalf(

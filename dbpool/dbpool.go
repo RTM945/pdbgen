@@ -26,6 +26,10 @@ var (
 	// ErrRowNotFound：提交前 flush 的 UPDATE / DELETE 没有命中任何行，这一行已经不在了。
 	ErrRowNotFound = errors.New("dbpool: row not found at flush")
 
+	// ErrRowChanged：事务里再次查到一行，库里的值和之前读到的不一样，而这一行在本事务里已经改过。
+	// 接着写会盖掉别人的修改，所以整个事务回滚。持有锁改的行别人改不了，只有 lock="none" 的表和绕过锁的手写 SQL 会遇到。
+	ErrRowChanged = errors.New("dbpool: row was changed by another transaction (or by handwritten SQL in this one) after it was read and modified here")
+
 	// ErrNotOpen：还没有 Open / Init（或者已经 Close）就开事务、查询。
 	ErrNotOpen = errors.New("dbpool: not open: call dbpool.Open or dbpool.Init first")
 
@@ -279,6 +283,8 @@ func (d *DB) Query(ctx context.Context, fn func(context.Context) error) (err err
 				panic(r)
 			}
 			err = aerr
+		} else if err == nil {
+			err = ctx.Err() // 回调没理会到期、取消：和 Procedure 一样不算成功
 		}
 		if overBudget(ctx, err) {
 			err = fmt.Errorf("%w: %w", ErrTimeout, err)

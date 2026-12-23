@@ -47,8 +47,7 @@
         <variable name="total" type="int32"/> 总共领了几次
     </bean>
 
-    <!-- 归玩家的表应该写 lock="uid"。这里写 none 是因为 dbpool 的集成测试拿它当"没有锁保护的表"，在不加锁的事务里改 -->
-    <table name="user_red_envelope" bean="RedEnvelope" lock="none">
+    <table name="user_red_envelope" bean="RedEnvelope" lock="uid">
         <primaryKey variable="id" autoIncrement="true"/>
         <index variable="uid,actId" unique="true"/>
     </table>

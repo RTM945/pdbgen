@@ -30,7 +30,7 @@ type {{ .TypeName }} struct {
 {{- end }}
 
 	loaded   bool   // 对应数据库里的一行：查出来的，或者 Insert 过的
-	deleted  bool   // 标记了删除，提交前 flush 成 DELETE
+	deleted  bool   // 标记了删除，提交前 flush 成 DELETE：SetXxx 会 panic
 	detached bool   // 脱离了事务：SetXxx / Delete 会 panic
 {{- if .Lock }}
 	foreign  bool   // 当前事务没有持有保护这一行的锁（{{ .Lock.Name }} 的值）：SetXxx / Delete 会 panic
@@ -76,6 +76,9 @@ func (o *{{ $.TypeName }}) {{ .MethodName }}() {{ .GoType }} {
 
 func (o *{{ $.TypeName }}) Set{{ .MethodName }}(v {{ .GoType }}) {
 {{- end }}
+	if o.deleted {
+		dbctx.PanicDeleted(o)
+	}
 	if o.detached {
 		dbctx.PanicDetached(o)
 	}
@@ -158,12 +161,8 @@ func (o *{{ .TypeName }}) FlushStmt() (string, []any) {
 	)
 }
 
-func (o *{{ .TypeName }}) FlushDone() {
-	if o.deleted {
-		o.loaded, o.deleted = false, false
-	}
-	o.dirty = 0
-}
+// FlushDone 不清 deleted：删掉的对象带着旧主键，不能再改，也不能当新对象 Insert。
+func (o *{{ .TypeName }}) FlushDone() { o.dirty = 0 }
 
 func scan{{ .TypeName }}(s dbctx.Scanner) (*{{ .TypeName }}, error) {
 	o := &{{ .TypeName }}{loaded: true}

@@ -40,10 +40,8 @@ func benchProcedure(b *testing.B, showSQL bool, logger *slog.Logger, lock func(u
 	uid := time.Now().UnixNano() + 990
 	var id int64
 	if err := WithTx(ctx, func(ctx context.Context) error {
-		v := ptable.NewRedEnvelope()
-		v.SetUid(uid)
-		v.SetActId(99)
-		ptable.UserRedEnvelopeTable.Insert(ctx, v)
+		v := ptable.NewGMMail() // lock="none"：不加锁也能改
+		ptable.UserGmMailTable.Insert(ctx, v)
 		id = v.Id()
 		return nil
 	}); err != nil {
@@ -51,7 +49,7 @@ func benchProcedure(b *testing.B, showSQL bool, logger *slog.Logger, lock func(u
 	}
 	b.Cleanup(func() {
 		_ = WithTx(context.Background(), func(ctx context.Context) error {
-			_, err := dbctx.SQLTxFromCtx(ctx, ptable.DBName).Exec(ctx, `DELETE FROM user_red_envelope WHERE uid = $1`, uid)
+			_, err := dbctx.SQLTxFromCtx(ctx, ptable.DBName).Exec(ctx, `DELETE FROM user_gm_mail WHERE id = $1`, id)
 			return err
 		})
 	})
@@ -60,12 +58,12 @@ func benchProcedure(b *testing.B, showSQL bool, logger *slog.Logger, lock func(u
 	if lock != nil {
 		opts.Lock = lock(uid)
 	}
-	var n int32
+	var n int64
 	b.ReportAllocs()
 	for b.Loop() {
 		n++
 		if err := Procedure(ctx, opts, func(ctx context.Context) error {
-			ptable.UserRedEnvelopeTable.GetById(ctx, id).SetTotal(n)
+			ptable.UserGmMailTable.GetById(ctx, id).SetStartAt(n)
 			return nil
 		}); err != nil {
 			b.Fatal(err)
@@ -73,7 +71,7 @@ func benchProcedure(b *testing.B, showSQL bool, logger *slog.Logger, lock func(u
 	}
 }
 
-// BenchmarkProcedureGetSet 最小的一次 Procedure：BEGIN（带 SET LOCAL）、GetById、SetTotal、flush 一条 UPDATE、COMMIT，
+// BenchmarkProcedureGetSet 最小的一次 Procedure：BEGIN（带 SET LOCAL）、GetById、SetStartAt、flush 一条 UPDATE、COMMIT，
 // 四次往返。
 func BenchmarkProcedureGetSet(b *testing.B) {
 	quiet := slog.New(slog.NewTextHandler(io.Discard, &slog.HandlerOptions{Level: slog.LevelError}))

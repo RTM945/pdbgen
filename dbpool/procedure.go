@@ -94,7 +94,7 @@ func (d *DB) WithTx(ctx context.Context, fn func(context.Context) error) error {
 //     fn panic 时回滚后原样重抛；fn 调用 runtime.Goexit（测试里的 t.Fatal）也回滚。
 //     回滚时内存对象恢复到进事务时的样子，再执行 AfterRollback 钩子。COMMIT 成功后执行 AfterCommit 钩子。
 //     fn 只执行一次，不自动重试。
-//   - 超过预算返回 ErrTimeout；咨询锁没拿到返回 ErrAdvisoryLockNotAcquired；
+//   - 超过预算返回 ErrTimeout，发 COMMIT 之前到期就不提交；咨询锁没拿到返回 ErrAdvisoryLockNotAcquired；
 //     COMMIT 等不到结果返回 ErrCommitUnknown（这时不回滚内存，也不执行钩子）。
 //   - 不能嵌套：ctx 里已经有事务时返回 ErrNestedTransaction（别的库的事务也算）。钩子拿到的 ctx 不带事务，可以开新事务。
 //   - 结束后（提交、回滚、提交结果不确定）事务里的实体全部脱离事务，再改会 panic。
@@ -156,9 +156,18 @@ func (d *DB) procedure(ctx context.Context, opts ProcedureOptions, fn func(conte
 	}()
 
 	if err = d.acquire(ctx, opts.Lock, txn.SQLTx()); err == nil {
-		if err = fn(ctx); err == nil {
-			err = txn.flush(ctx)
-		}
+		err = fn(ctx)
+	}
+	// 协作式的预算：框架不会打断 fn，fn 返回之后、COMMIT 发出去之前各看一次 ctx，到期或者取消了就不提交。
+	// 只靠 SQL 报错不够：fn 可能没理会到期，之后又没有要 flush 的修改。
+	if err == nil {
+		err = ctx.Err()
+	}
+	if err == nil {
+		err = txn.flush(ctx)
+	}
+	if err == nil {
+		err = ctx.Err()
 	}
 	if err != nil {
 		ended = true
@@ -168,7 +177,8 @@ func (d *DB) procedure(ctx context.Context, opts ProcedureOptions, fn func(conte
 
 	err = d.commit(ctx, tx)
 	ended = true
-	if !errors.Is(err, pgx.ErrTxCommitRollback) { // 那种情况由下面的 rollback 记
+	rolledBack := notCommitted(err)
+	if !rolledBack { // 那种情况由下面的 rollback 记
 		d.stats.procedureTime.observe(time.Since(start))
 	}
 	switch {
@@ -177,9 +187,7 @@ func (d *DB) procedure(ctx context.Context, opts ProcedureOptions, fn func(conte
 		d.stats.committed.Add(1)
 		runHooks(hookCtx, "after-commit", txn.afterCommit)
 		return nil
-	case errors.Is(err, pgx.ErrTxCommitRollback):
-		// 事务之前已经出错（比如业务自己执行的 SQL 失败了却没有返回错误），PostgreSQL 把 COMMIT
-		// 当成了 ROLLBACK：结果确定，按回滚处理。
+	case rolledBack:
 		d.rollback(hookCtx, tx, txn)
 		return d.failed(ctx, err)
 	default:
@@ -208,6 +216,18 @@ func (d *DB) commit(ctx context.Context, tx pgx.Tx) error {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), d.commitTimeout)
 	defer cancel()
 	return tx.Commit(ctx)
+}
+
+// notCommitted 报告 COMMIT 的错误 err 是不是说明事务确定没有提交，这时按回滚处理：
+//   - 事务之前已经出错（比如业务自己执行的 SQL 失败了却没有返回错误），PostgreSQL 把 COMMIT 当成了 ROLLBACK；
+//   - COMMIT 时 PostgreSQL 报 ERROR（延迟约束、延迟触发器、串行化失败）。FATAL 不算：连接是在哪一步断的不知道。
+//     SeverityUnlocalized 只有 PostgreSQL 自己会填，中间的代理（pgBouncer）报的错不会当成确定的结果；
+//   - 连接早就断了，COMMIT 没有发出去。
+func notCommitted(err error) bool {
+	if pgErr, ok := errors.AsType[*pgconn.PgError](err); ok {
+		return pgErr.SeverityUnlocalized == "ERROR"
+	}
+	return errors.Is(err, pgx.ErrTxCommitRollback) || pgconn.SafeToRetry(err)
 }
 
 // rollback 恢复内存对象，回滚 SQL 事务，再执行 AfterRollback 钩子。

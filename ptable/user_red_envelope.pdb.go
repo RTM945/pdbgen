@@ -21,10 +21,14 @@ type RedEnvelope struct {
 	total         int32
 
 	loaded   bool   // 对应数据库里的一行：查出来的，或者 Insert 过的
-	deleted  bool   // 标记了删除，提交前 flush 成 DELETE
+	deleted  bool   // 标记了删除，提交前 flush 成 DELETE：SetXxx 会 panic
 	detached bool   // 脱离了事务：SetXxx / Delete 会 panic
+	foreign  bool   // 当前事务没有持有保护这一行的锁（uid 的值）：SetXxx / Delete 会 panic
 	dirty    uint64 // 改过、还没落库的列，第 i 位对应 updateColumnsRedEnvelope[i]
 }
+
+// RedEnvelope 的每一行由 key 等于 uid 的 bigint 咨询锁保护（pdb.xml 的 lock），修改要持有它。
+var _ dbctx.Owned = (*RedEnvelope)(nil)
 
 const (
 	dirtyRedEnvelopeUid           uint64 = 1 << 0
@@ -57,8 +61,14 @@ func (o *RedEnvelope) Uid() int64 {
 }
 
 func (o *RedEnvelope) SetUid(v int64) {
+	if o.deleted {
+		dbctx.PanicDeleted(o)
+	}
 	if o.detached {
 		dbctx.PanicDetached(o)
+	}
+	if o.foreign {
+		dbctx.PanicForeign(o)
 	}
 	if o.uid != v {
 		o.uid = v
@@ -71,8 +81,14 @@ func (o *RedEnvelope) ActId() int32 {
 }
 
 func (o *RedEnvelope) SetActId(v int32) {
+	if o.deleted {
+		dbctx.PanicDeleted(o)
+	}
 	if o.detached {
 		dbctx.PanicDetached(o)
+	}
+	if o.foreign {
+		dbctx.PanicForeign(o)
 	}
 	if o.actId != v {
 		o.actId = v
@@ -85,8 +101,14 @@ func (o *RedEnvelope) LastRefreshAt() int64 {
 }
 
 func (o *RedEnvelope) SetLastRefreshAt(v int64) {
+	if o.deleted {
+		dbctx.PanicDeleted(o)
+	}
 	if o.detached {
 		dbctx.PanicDetached(o)
+	}
+	if o.foreign {
+		dbctx.PanicForeign(o)
 	}
 	if o.lastRefreshAt != v {
 		o.lastRefreshAt = v
@@ -99,8 +121,14 @@ func (o *RedEnvelope) TodayCount() int32 {
 }
 
 func (o *RedEnvelope) SetTodayCount(v int32) {
+	if o.deleted {
+		dbctx.PanicDeleted(o)
+	}
 	if o.detached {
 		dbctx.PanicDetached(o)
+	}
+	if o.foreign {
+		dbctx.PanicForeign(o)
 	}
 	if o.todayCount != v {
 		o.todayCount = v
@@ -113,8 +141,14 @@ func (o *RedEnvelope) Total() int32 {
 }
 
 func (o *RedEnvelope) SetTotal(v int32) {
+	if o.deleted {
+		dbctx.PanicDeleted(o)
+	}
 	if o.detached {
 		dbctx.PanicDetached(o)
+	}
+	if o.foreign {
+		dbctx.PanicForeign(o)
 	}
 	if o.total != v {
 		o.total = v
@@ -126,6 +160,9 @@ func (o *RedEnvelope) SetTotal(v int32) {
 func (o *RedEnvelope) Delete() {
 	if o.detached {
 		dbctx.PanicDetached(o)
+	}
+	if o.foreign {
+		dbctx.PanicForeign(o)
 	}
 	if o.loaded {
 		o.deleted = true
@@ -149,6 +186,12 @@ func (o *RedEnvelope) Detach() {
 		o.detached = true
 	}
 }
+
+// 以下实现 dbctx.Owned。
+
+func (o *RedEnvelope) LockKey() (string, int64) { return "uid", o.uid }
+
+func (o *RedEnvelope) MarkForeign() { o.foreign = true }
 
 func (o *RedEnvelope) DirtyColumns() uint64 {
 	if !o.loaded || o.deleted {
@@ -175,12 +218,8 @@ func (o *RedEnvelope) FlushStmt() (string, []any) {
 	)
 }
 
-func (o *RedEnvelope) FlushDone() {
-	if o.deleted {
-		o.loaded, o.deleted = false, false
-	}
-	o.dirty = 0
-}
+// FlushDone 不清 deleted：删掉的对象带着旧主键，不能再改，也不能当新对象 Insert。
+func (o *RedEnvelope) FlushDone() { o.dirty = 0 }
 
 func scanRedEnvelope(s dbctx.Scanner) (*RedEnvelope, error) {
 	o := &RedEnvelope{loaded: true}

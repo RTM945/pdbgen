@@ -24,7 +24,7 @@ func TestRollbackRestoresLoadedRecord(t *testing.T) {
 
 	var obj *ptable.RedEnvelope
 	sentinel := errors.New("business failed")
-	err := WithTx(ctx, func(ctx context.Context) error {
+	err := withUID(ctx, uid, func(ctx context.Context) error {
 		obj = ptable.UserRedEnvelopeTable.GetByUidActId(ctx, uid, actId)
 		if obj == nil {
 			t.Fatal("查不到准备的数据")
@@ -45,7 +45,7 @@ func TestRollbackRestoresLoadedRecord(t *testing.T) {
 	}
 
 	// 数据库也回滚了
-	if err := WithTx(ctx, func(ctx context.Context) error {
+	if err := withUID(ctx, uid, func(ctx context.Context) error {
 		v := ptable.UserRedEnvelopeTable.GetByUidActId(ctx, uid, actId)
 		if v.TodayCount() != 2 || v.Total() != 3 {
 			t.Fatalf("数据库应回滚，实际 %d/%d", v.TodayCount(), v.Total())
@@ -69,7 +69,7 @@ func TestRollbackRestoresOnPanic(t *testing.T) {
 
 	var obj *ptable.RedEnvelope
 	msg := catchPanic(t, func() {
-		_ = WithTx(ctx, func(ctx context.Context) error {
+		_ = withUID(ctx, uid, func(ctx context.Context) error {
 			obj = ptable.UserRedEnvelopeTable.GetByUidActId(ctx, uid, actId)
 			if obj == nil {
 				t.Fatal("查不到准备的数据")
@@ -140,7 +140,7 @@ func TestAfterRollbackHookSeesRestoredState(t *testing.T) {
 	var obj *ptable.RedEnvelope
 	hookToday := int32(-1)
 	sentinel := errors.New("business failed")
-	err := WithTx(ctx, func(ctx context.Context) error {
+	err := withUID(ctx, uid, func(ctx context.Context) error {
 		obj = ptable.UserRedEnvelopeTable.GetByUidActId(ctx, uid, actId)
 		if obj == nil {
 			t.Fatal("查不到准备的数据")
@@ -166,20 +166,18 @@ func TestRollbackRestoresMultipleCachedRecords(t *testing.T) {
 	setupTestDB(t)
 
 	ctx := t.Context()
-	uid1 := time.Now().UnixNano() + 4
-	uid2 := uid1 + 1
+	uid := time.Now().UnixNano() + 4
 	const actId int32 = 24
-	defer cleanupRedEnvelope(t, ctx, uid1)
-	defer cleanupRedEnvelope(t, ctx, uid2)
+	defer cleanupRedEnvelope(t, ctx, uid)
 
-	seedRedEnvelope(t, ctx, uid1, actId, 1, 0)
-	seedRedEnvelope(t, ctx, uid2, actId, 2, 0)
+	seedRedEnvelope(t, ctx, uid, actId, 1, 0)
+	seedRedEnvelope(t, ctx, uid, actId+1, 2, 0)
 
 	var a, b *ptable.RedEnvelope
 	sentinel := errors.New("business failed")
-	err := WithTx(ctx, func(ctx context.Context) error {
-		a = ptable.UserRedEnvelopeTable.GetByUidActId(ctx, uid1, actId)
-		b = ptable.UserRedEnvelopeTable.GetByUidActId(ctx, uid2, actId)
+	err := withUID(ctx, uid, func(ctx context.Context) error {
+		a = ptable.UserRedEnvelopeTable.GetByUidActId(ctx, uid, actId)
+		b = ptable.UserRedEnvelopeTable.GetByUidActId(ctx, uid, actId+1)
 		if a == nil || b == nil {
 			t.Fatal("查不到准备的数据")
 		}

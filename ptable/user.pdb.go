@@ -20,7 +20,7 @@ type User struct {
 	token       string
 
 	loaded   bool   // 对应数据库里的一行：查出来的，或者 Insert 过的
-	deleted  bool   // 标记了删除，提交前 flush 成 DELETE
+	deleted  bool   // 标记了删除，提交前 flush 成 DELETE：SetXxx 会 panic
 	detached bool   // 脱离了事务：SetXxx / Delete 会 panic
 	foreign  bool   // 当前事务没有持有保护这一行的锁（id 的值）：SetXxx / Delete 会 panic
 	dirty    uint64 // 改过、还没落库的列，第 i 位对应 updateColumnsUser[i]
@@ -58,6 +58,9 @@ func (o *User) Name() string {
 }
 
 func (o *User) SetName(v string) {
+	if o.deleted {
+		dbctx.PanicDeleted(o)
+	}
 	if o.detached {
 		dbctx.PanicDetached(o)
 	}
@@ -75,6 +78,9 @@ func (o *User) LastLoginAt() int64 {
 }
 
 func (o *User) SetLastLoginAt(v int64) {
+	if o.deleted {
+		dbctx.PanicDeleted(o)
+	}
 	if o.detached {
 		dbctx.PanicDetached(o)
 	}
@@ -92,6 +98,9 @@ func (o *User) CreatedAt() int64 {
 }
 
 func (o *User) SetCreatedAt(v int64) {
+	if o.deleted {
+		dbctx.PanicDeleted(o)
+	}
 	if o.detached {
 		dbctx.PanicDetached(o)
 	}
@@ -109,6 +118,9 @@ func (o *User) Token() string {
 }
 
 func (o *User) SetToken(v string) {
+	if o.deleted {
+		dbctx.PanicDeleted(o)
+	}
 	if o.detached {
 		dbctx.PanicDetached(o)
 	}
@@ -182,12 +194,8 @@ func (o *User) FlushStmt() (string, []any) {
 	)
 }
 
-func (o *User) FlushDone() {
-	if o.deleted {
-		o.loaded, o.deleted = false, false
-	}
-	o.dirty = 0
-}
+// FlushDone 不清 deleted：删掉的对象带着旧主键，不能再改，也不能当新对象 Insert。
+func (o *User) FlushDone() { o.dirty = 0 }
 
 func scanUser(s dbctx.Scanner) (*User, error) {
 	o := &User{loaded: true}
