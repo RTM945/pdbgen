@@ -496,6 +496,24 @@ func TestDirtyRecordNotOverwritten(t *testing.T) {
 	}
 }
 
+// TestSwallowedRowChangedStillRollsBack 业务在回调里 recover 了 ErrRowChanged，事务也不能提交：改过的对象是按旧值算的。
+func TestSwallowedRowChangedStillRollsBack(t *testing.T) {
+	uid := time.Now().UnixNano()
+	id := insertEnvelope(t, uid)
+	err := withUID(t.Context(), uid, func(ctx context.Context) error {
+		ptable.UserRedEnvelopeTable.GetById(ctx, id).SetTotal(5)
+		execOutside(t, `UPDATE public.user_red_envelope SET total = 100 WHERE id = $1`, id)
+		catchPanic(t, func() { ptable.UserRedEnvelopeTable.GetByUidActId(ctx, uid, 1) })
+		return nil
+	})
+	if !errors.Is(err, ErrRowChanged) {
+		t.Errorf("期望 ErrRowChanged，实际 %v", err)
+	}
+	if v := selectRedEnvelope(t, t.Context(), uid, 1); v.Total() != 100 {
+		t.Errorf("别人的修改应该还在，实际 total=%d", v.Total())
+	}
+}
+
 // TestQueryResultMatchesPredicate 任务书里的场景：A 不持锁读一封邮件，B 持锁把 conf_id 改成 99 并提交，
 // A 再查 conf_id=99。返回的对象必须满足条件，并且仍然只读。TestForeignRecordReadConsistency 是同一个场景的其余部分。
 func TestQueryResultMatchesPredicate(t *testing.T) {

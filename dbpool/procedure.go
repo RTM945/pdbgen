@@ -1,6 +1,7 @@
 package dbpool
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -161,7 +162,7 @@ func (d *DB) procedure(ctx context.Context, opts ProcedureOptions, fn func(conte
 	// 协作式的预算：框架不会打断 fn，fn 返回之后、COMMIT 发出去之前各看一次 ctx，到期或者取消了就不提交。
 	// 只靠 SQL 报错不够：fn 可能没理会到期，之后又没有要 flush 的修改。
 	if err == nil {
-		err = ctx.Err()
+		err = cmp.Or(txn.conflict, ctx.Err())
 	}
 	if err == nil {
 		err = txn.flush(ctx)

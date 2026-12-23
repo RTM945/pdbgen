@@ -105,3 +105,37 @@ func addTrigger(t *testing.T, ctx context.Context, tx dbctx.SQLTx, body string) 
 		}
 	}
 }
+
+// TestInsertedRowTakesQueriedValue 触发器、手写 SQL 改了本事务插入的行：再次查到时对象换成库里的值，结果满足查询条件；
+// 指针不变，之后照常改、照常回滚成插入前的样子。
+func TestInsertedRowTakesQueriedValue(t *testing.T) {
+	uid := time.Now().UnixNano()
+	var v *ptable.RedEnvelope
+	if err := inRolledBackTx(t, uid, func(ctx context.Context, tx dbctx.SQLTx) {
+		addTrigger(t, ctx, tx, "NEW.act_id := 99")
+		v = newEnvelope(ctx, uid, 17)
+		if v.ActId() != 17 {
+			t.Errorf("Insert 只回填主键，实际 act_id=%d", v.ActId())
+		}
+		if got := ptable.UserRedEnvelopeTable.GetByUidActId(ctx, uid, 99); got != v || got.ActId() != 99 {
+			t.Errorf("应该是插入的对象，act_id 是库里的 99，实际 %v act_id=%d", got == v, got.ActId())
+		}
+		if _, err := tx.Exec(ctx, `UPDATE public.user_red_envelope SET total = 7 WHERE id = $1`, v.Id()); err != nil {
+			t.Fatal(err)
+		}
+		ptable.UserRedEnvelopeTable.GetByUidActId(ctx, uid, 99)
+		if v.Total() != 7 {
+			t.Errorf("应该换成手写 SQL 改的 7，实际 %d", v.Total())
+		}
+		v.SetTotal(8)
+		ptable.UserRedEnvelopeTable.GetByUidActId(ctx, uid, 99)
+		if v.Total() != 8 {
+			t.Errorf("本事务的修改不能丢，实际 %d", v.Total())
+		}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if v.Id() != 0 || v.ActId() != 17 || v.Total() != 0 {
+		t.Errorf("应该恢复成插入前的样子，实际 id=%d act_id=%d total=%d", v.Id(), v.ActId(), v.Total())
+	}
+}
