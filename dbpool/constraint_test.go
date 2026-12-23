@@ -10,7 +10,7 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 
 	"pdbgen/dbctx"
-	"pdbgen/ptable"
+	"pdbgen/internal/example/ptable"
 )
 
 // 这个文件验证框架把约定写成了约束：不支持的写法当场报错，而不是静默出错。
@@ -104,7 +104,7 @@ func TestRecordDetachedAfterTransaction(t *testing.T) {
 
 	for _, fail := range []bool{false, true} {
 		var v *ptable.RedEnvelope
-		_ = WithTx(ctx, func(ctx context.Context) error {
+		_ = withUID(ctx, uid, func(ctx context.Context) error {
 			v = ptable.UserRedEnvelopeTable.GetByUidActId(ctx, uid, actId)
 			v.SetTotal(v.Total() + 1)
 			if fail {
@@ -163,7 +163,7 @@ func TestQueryByModifiedColumnPanics(t *testing.T) {
 	seedRedEnvelope(t, ctx, uid, 51, 1, 0)
 
 	var msg string
-	_ = WithTx(ctx, func(ctx context.Context) error {
+	_ = withUID(ctx, uid, func(ctx context.Context) error {
 		a := ptable.UserRedEnvelopeTable.GetByUidActId(ctx, uid, 50)
 		a.SetTodayCount(9) // 不在查询条件里的列
 		if ptable.UserRedEnvelopeTable.GetByUidActId(ctx, uid, 51) == nil {
@@ -195,7 +195,7 @@ func TestDeleteThenInsertSameUniqueKeyFails(t *testing.T) {
 
 	var err error
 	msg := catchPanic(t, func() {
-		err = WithTx(ctx, func(ctx context.Context) error {
+		err = withUID(ctx, uid, func(ctx context.Context) error {
 			ptable.UserRedEnvelopeTable.GetByUidActId(ctx, uid, actId).Delete()
 			fresh := ptable.NewRedEnvelope()
 			fresh.SetUid(uid)
@@ -226,7 +226,7 @@ func TestFlushMissingRowFails(t *testing.T) {
 	defer cleanupRedEnvelope(t, ctx, uid)
 	seedRedEnvelope(t, ctx, uid, actId, 1, 0)
 
-	err := WithTx(ctx, func(ctx context.Context) error {
+	err := withUID(ctx, uid, func(ctx context.Context) error {
 		v := ptable.UserRedEnvelopeTable.GetByUidActId(ctx, uid, actId)
 		v.SetTotal(9)
 		_, err := dbctx.SQLTxFromCtx(ctx, ptable.DBName).Exec(ctx, `DELETE FROM user_red_envelope WHERE id = $1`, v.Id())

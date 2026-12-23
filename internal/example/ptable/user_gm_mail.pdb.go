@@ -23,7 +23,7 @@ type GMMail struct {
 	condition     string
 
 	loaded   bool   // 对应数据库里的一行：查出来的，或者 Insert 过的
-	deleted  bool   // 标记了删除，提交前 flush 成 DELETE
+	deleted  bool   // 标记了删除，提交前 flush 成 DELETE：SetXxx 会 panic
 	detached bool   // 脱离了事务：SetXxx / Delete 会 panic
 	dirty    uint64 // 改过、还没落库的列，第 i 位对应 updateColumnsGMMail[i]
 }
@@ -63,6 +63,9 @@ func (o *GMMail) Params() string {
 }
 
 func (o *GMMail) SetParams(v string) {
+	if o.deleted {
+		dbctx.PanicDeleted(o)
+	}
 	if o.detached {
 		dbctx.PanicDetached(o)
 	}
@@ -77,6 +80,9 @@ func (o *GMMail) AwardList() string {
 }
 
 func (o *GMMail) SetAwardList(v string) {
+	if o.deleted {
+		dbctx.PanicDeleted(o)
+	}
 	if o.detached {
 		dbctx.PanicDetached(o)
 	}
@@ -91,6 +97,9 @@ func (o *GMMail) StartAt() int64 {
 }
 
 func (o *GMMail) SetStartAt(v int64) {
+	if o.deleted {
+		dbctx.PanicDeleted(o)
+	}
 	if o.detached {
 		dbctx.PanicDetached(o)
 	}
@@ -105,6 +114,9 @@ func (o *GMMail) EndAt() int64 {
 }
 
 func (o *GMMail) SetEndAt(v int64) {
+	if o.deleted {
+		dbctx.PanicDeleted(o)
+	}
 	if o.detached {
 		dbctx.PanicDetached(o)
 	}
@@ -119,6 +131,9 @@ func (o *GMMail) Channel() string {
 }
 
 func (o *GMMail) SetChannel(v string) {
+	if o.deleted {
+		dbctx.PanicDeleted(o)
+	}
 	if o.detached {
 		dbctx.PanicDetached(o)
 	}
@@ -133,6 +148,9 @@ func (o *GMMail) UserCreatedAt() int64 {
 }
 
 func (o *GMMail) SetUserCreatedAt(v int64) {
+	if o.deleted {
+		dbctx.PanicDeleted(o)
+	}
 	if o.detached {
 		dbctx.PanicDetached(o)
 	}
@@ -147,6 +165,9 @@ func (o *GMMail) Condition() string {
 }
 
 func (o *GMMail) SetCondition(v string) {
+	if o.deleted {
+		dbctx.PanicDeleted(o)
+	}
 	if o.detached {
 		dbctx.PanicDetached(o)
 	}
@@ -211,12 +232,8 @@ func (o *GMMail) FlushStmt() (string, []any) {
 	)
 }
 
-func (o *GMMail) FlushDone() {
-	if o.deleted {
-		o.loaded, o.deleted = false, false
-	}
-	o.dirty = 0
-}
+// FlushDone 不清 deleted：删掉的对象带着旧主键，不能再改，也不能当新对象 Insert。
+func (o *GMMail) FlushDone() { o.dirty = 0 }
 
 func scanGMMail(s dbctx.Scanner) (*GMMail, error) {
 	o := &GMMail{loaded: true}

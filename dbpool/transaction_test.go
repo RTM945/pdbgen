@@ -49,10 +49,10 @@ func TestAddCachedRecordReturnsExisting(t *testing.T) {
 	first := &rowStub{table: "user_mail", id: 7}
 	second := &rowStub{table: "user_mail", id: 7}
 
-	if got := txn.AddCachedRecord(first); got != first {
+	if got, _ := txn.AddCachedRecord(first); got != first {
 		t.Fatalf("第一次登记应返回对象本身，实际 %p", got)
 	}
-	if got := txn.AddCachedRecord(second); got != first {
+	if got, _ := txn.AddCachedRecord(second); got != first {
 		t.Fatalf("同一行第二次登记应返回已有对象，实际 %p", got)
 	}
 	if len(txn.items) != 1 || len(txn.snapshots) != 1 {
@@ -101,7 +101,7 @@ func TestAddCachedRecordAfterIdentityAssigned(t *testing.T) {
 	}
 
 	obj.id = 7
-	if got := txn.AddCachedRecord(obj); got != obj {
+	if got, _ := txn.AddCachedRecord(obj); got != obj {
 		t.Fatalf("回填主键后应返回对象本身，实际 %p", got)
 	}
 	if rec, ok := txn.GetCachedRecord("user_mail", 7); !ok || rec != obj {

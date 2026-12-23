@@ -9,7 +9,7 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 
 	"pdbgen/dbctx"
-	"pdbgen/ptable"
+	"pdbgen/internal/example/ptable"
 )
 
 func TestBuildBeginSQL(t *testing.T) {

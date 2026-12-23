@@ -16,7 +16,7 @@ import (
 	"errors"
 	"time"
 
-	"pdbgen/ptable"
+	"pdbgen/internal/example/ptable"
 )
 
 // resetHour 是每天换日的钟点：5 点之前算前一天。

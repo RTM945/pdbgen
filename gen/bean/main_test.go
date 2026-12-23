@@ -191,7 +191,7 @@ func TestBuildTableGenRejects(t *testing.T) {
 		{"相同的部分索引", probeSchema([]readxml.Variable{flag},
 			readxml.Index{Where: "on=true", Method: "On"}, readxml.Index{Where: "on = true", Method: "On2"}), "repeats the primary key or another index"},
 		{"部分索引方法名重复", probeSchema([]readxml.Variable{flag},
-			readxml.Index{Where: "on=true", Method: "On"}, readxml.Index{Where: "on=false", Method: "On"}), "is already used by another query"},
+			readxml.Index{Where: "on=true", Method: "On"}, readxml.Index{Where: "on=false", Method: "On", Name: "idx_off"}), "is already used by another query"},
 		{"部分索引方法名和普通索引重复", probeSchema([]readxml.Variable{str, flag},
 			readxml.Index{Variable: "name"}, readxml.Index{Where: "on=true", Method: "ByName"}), "is already used by another query"},
 		{"lock 列不存在", withLock(probeSchema([]readxml.Variable{str}), "uid"), "is not in the bean"},
@@ -203,7 +203,7 @@ func TestBuildTableGenRejects(t *testing.T) {
 		}, readxml.Index{Variable: "uid, x, y"}, readxml.Index{Variable: "uidX, z"}), "SelectByUidX"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			_, err := buildTableGen(tc.schema, tc.schema.Tables[0])
+			_, err := generateAll(tc.schema)
 			if err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("期望报错包含 %q，实际: %v", tc.want, err)
 			}
@@ -245,8 +245,9 @@ func TestGenerateTableLock(t *testing.T) {
 	}
 }
 
-// TestLockMustBeDeclared 普通表必须写明 lock，漏写报错；分区表只追加，不用写（partitionXML 就没写）。
-func TestLockMustBeDeclared(t *testing.T) {
+// TestUnprotectedPlayerTableRejectsWrite 玩家的表漏写 lock 就生成不出来，也就没有不受保护的写法；写了 lock 的表
+// 没持有锁时改不了（运行时见 dbpool 的 TestOwnedRowWithoutLock）。分区表只追加，不用写（partitionXML 就没写）。
+func TestUnprotectedPlayerTableRejectsWrite(t *testing.T) {
 	_, err := generateAll(parseSchema(t, `<pdb>
   <bean name="Probe"><variable name="id" type="int64"/><variable name="uid" type="int64"/></bean>
   <table name="probe" bean="Probe"><primaryKey variable="id" autoIncrement="true"/></table>

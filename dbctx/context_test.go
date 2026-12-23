@@ -61,14 +61,16 @@ func (t *testTransaction) GetCachedRecord(table string, id int64) (Flusher, bool
 	return rec, ok
 }
 
-func (t *testTransaction) AddCachedRecord(obj Flusher) Flusher {
+func (t *testTransaction) Ended() bool { return false }
+
+func (t *testTransaction) AddCachedRecord(obj Flusher) (Flusher, error) {
 	key := testKey{table: obj.TableName(), id: obj.Identity()}
 	if existing, ok := t.records[key]; ok {
-		return existing
+		return existing, nil
 	}
 	t.records[key] = obj
 	t.items = append(t.items, obj)
-	return obj
+	return obj, nil
 }
 
 func (t *testTransaction) Records() []Flusher { return t.items }

@@ -19,7 +19,7 @@ type UserMemory struct {
 	embedding dbctx.Vector
 
 	loaded   bool   // 对应数据库里的一行：查出来的，或者 Insert 过的
-	deleted  bool   // 标记了删除，提交前 flush 成 DELETE
+	deleted  bool   // 标记了删除，提交前 flush 成 DELETE：SetXxx 会 panic
 	detached bool   // 脱离了事务：SetXxx / Delete 会 panic
 	dirty    uint64 // 改过、还没落库的列，第 i 位对应 updateColumnsUserMemory[i]
 }
@@ -51,6 +51,9 @@ func (o *UserMemory) Uid() int64 {
 }
 
 func (o *UserMemory) SetUid(v int64) {
+	if o.deleted {
+		dbctx.PanicDeleted(o)
+	}
 	if o.detached {
 		dbctx.PanicDetached(o)
 	}
@@ -65,6 +68,9 @@ func (o *UserMemory) Text() string {
 }
 
 func (o *UserMemory) SetText(v string) {
+	if o.deleted {
+		dbctx.PanicDeleted(o)
+	}
 	if o.detached {
 		dbctx.PanicDetached(o)
 	}
@@ -77,6 +83,9 @@ func (o *UserMemory) SetText(v string) {
 // SetEmbedding 的 v 必须是 3 维，存的是它的副本。这一列只写不读：没有 getter，查询也不读它，
 // 比较（最近邻）写在手写的 SQL 里，参数用 dbctx.NewVector。
 func (o *UserMemory) SetEmbedding(v []float32) {
+	if o.deleted {
+		dbctx.PanicDeleted(o)
+	}
 	if o.detached {
 		dbctx.PanicDetached(o)
 	}
@@ -137,12 +146,8 @@ func (o *UserMemory) FlushStmt() (string, []any) {
 	)
 }
 
-func (o *UserMemory) FlushDone() {
-	if o.deleted {
-		o.loaded, o.deleted = false, false
-	}
-	o.dirty = 0
-}
+// FlushDone 不清 deleted：删掉的对象带着旧主键，不能再改，也不能当新对象 Insert。
+func (o *UserMemory) FlushDone() { o.dirty = 0 }
 
 func scanUserMemory(s dbctx.Scanner) (*UserMemory, error) {
 	o := &UserMemory{loaded: true}

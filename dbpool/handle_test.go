@@ -7,7 +7,7 @@ import (
 	"testing"
 
 	"pdbgen/dbctx"
-	"pdbgen/ptable"
+	"pdbgen/internal/example/ptable"
 )
 
 // TestSecondHandle New 出来的句柄和默认句柄各用各的连接池；生成的代码在别的库的事务、查询里直接 panic，

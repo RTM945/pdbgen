@@ -2,13 +2,21 @@ package dbpool
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"io"
 	"log/slog"
+	"math/rand/v2"
+	"slices"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+
 	"pdbgen/dbctx"
-	"pdbgen/ptable"
+	"pdbgen/internal/example/ptable"
 )
 
 // 基准要连 pdb.xml 里的库，结果主要是往返时间；分配数（allocs/op）和库无关，是客户端的开销。
@@ -40,10 +48,8 @@ func benchProcedure(b *testing.B, showSQL bool, logger *slog.Logger, lock func(u
 	uid := time.Now().UnixNano() + 990
 	var id int64
 	if err := WithTx(ctx, func(ctx context.Context) error {
-		v := ptable.NewRedEnvelope()
-		v.SetUid(uid)
-		v.SetActId(99)
-		ptable.UserRedEnvelopeTable.Insert(ctx, v)
+		v := ptable.NewGMMail() // lock="none"：不加锁也能改
+		ptable.UserGmMailTable.Insert(ctx, v)
 		id = v.Id()
 		return nil
 	}); err != nil {
@@ -51,7 +57,7 @@ func benchProcedure(b *testing.B, showSQL bool, logger *slog.Logger, lock func(u
 	}
 	b.Cleanup(func() {
 		_ = WithTx(context.Background(), func(ctx context.Context) error {
-			_, err := dbctx.SQLTxFromCtx(ctx, ptable.DBName).Exec(ctx, `DELETE FROM user_red_envelope WHERE uid = $1`, uid)
+			_, err := dbctx.SQLTxFromCtx(ctx, ptable.DBName).Exec(ctx, `DELETE FROM user_gm_mail WHERE id = $1`, id)
 			return err
 		})
 	})
@@ -60,12 +66,12 @@ func benchProcedure(b *testing.B, showSQL bool, logger *slog.Logger, lock func(u
 	if lock != nil {
 		opts.Lock = lock(uid)
 	}
-	var n int32
+	var n int64
 	b.ReportAllocs()
 	for b.Loop() {
 		n++
 		if err := Procedure(ctx, opts, func(ctx context.Context) error {
-			ptable.UserRedEnvelopeTable.GetById(ctx, id).SetTotal(n)
+			ptable.UserGmMailTable.GetById(ctx, id).SetStartAt(n)
 			return nil
 		}); err != nil {
 			b.Fatal(err)
@@ -73,7 +79,7 @@ func benchProcedure(b *testing.B, showSQL bool, logger *slog.Logger, lock func(u
 	}
 }
 
-// BenchmarkProcedureGetSet 最小的一次 Procedure：BEGIN（带 SET LOCAL）、GetById、SetTotal、flush 一条 UPDATE、COMMIT，
+// BenchmarkProcedureGetSet 最小的一次 Procedure：BEGIN（带 SET LOCAL）、GetById、SetStartAt、flush 一条 UPDATE、COMMIT，
 // 四次往返。
 func BenchmarkProcedureGetSet(b *testing.B) {
 	quiet := slog.New(slog.NewTextHandler(io.Discard, &slog.HandlerOptions{Level: slog.LevelError}))
@@ -84,6 +90,125 @@ func BenchmarkProcedureGetSet(b *testing.B) {
 	b.Run("TryAdvisoryLock", func(b *testing.B) {
 		benchProcedure(b, false, nil, func(uid int64) LockSpec { return TryAdvisoryLock(uid) })
 	})
+}
+
+// BenchmarkTransaction 客户端的开销（不连库）：登记 n 行、按条件查一次（CheckPredicate）、改其中一部分、flush、结束。
+func BenchmarkTransaction(b *testing.B) {
+	for _, n := range []int{1, 10, 100, 1000} {
+		for _, dirty := range []int{0, 10, 100} {
+			if n*dirty%100 != 0 {
+				continue // 1 行的 10%
+			}
+			b.Run(fmt.Sprintf("rows=%d/dirty=%d%%", n, dirty), func(b *testing.B) {
+				b.ReportAllocs()
+				for b.Loop() {
+					txn := newTransaction(discardTx{})
+					ctx := dbctx.WithTransaction(b.Context(), txn)
+					for i := range n {
+						rec := &rowStub{table: "t", id: int64(i + 1)}
+						txn.AddCachedRecord(rec)
+						if i*100 < n*dirty {
+							rec.dirty = 1
+						}
+					}
+					dbctx.CheckPredicate(ctx, "t", 2)
+					if err := txn.flush(ctx); err != nil {
+						b.Fatal(err)
+					}
+					txn.end()
+				}
+			})
+		}
+	}
+}
+
+// discardTx 是什么都不做的 SQLTx：每条语句都命中一行。
+type discardTx struct{ dbctx.SQLTx }
+
+func (discardTx) SendBatch(context.Context, *pgx.Batch) pgx.BatchResults { return discardResults{} }
+
+type discardResults struct{ pgx.BatchResults }
+
+func (discardResults) Exec() (pgconn.CommandTag, error) { return pgconn.NewCommandTag("UPDATE 1"), nil }
+func (discardResults) Close() error                     { return nil }
+
+// BenchmarkRequests 连库：并发的玩家请求（try 锁、读一行、改一行）。players=1 时都抢同一把锁，
+// 其余每个请求随机挑一个玩家。busy% 是没拿到锁的比例，p50 / p95 / p99 是一次 Procedure 的耗时。
+func BenchmarkRequests(b *testing.B) {
+	if testInitErr != nil {
+		b.Skip(testInitErr)
+	}
+	if err := reopenQuiet(b); err != nil {
+		b.Fatal(err)
+	}
+	for _, players := range []int{1, 1000} {
+		b.Run(fmt.Sprintf("players=%d", players), func(b *testing.B) {
+			ids := make([]int64, players)
+			if err := WithTx(b.Context(), func(ctx context.Context) error {
+				for i := range ids {
+					v := ptable.NewGMMail()
+					ptable.UserGmMailTable.Insert(ctx, v)
+					ids[i] = v.Id()
+				}
+				return nil
+			}); err != nil {
+				b.Fatal(err)
+			}
+			b.Cleanup(func() {
+				_, _ = active.Load().pool.Exec(context.Background(), `DELETE FROM user_gm_mail WHERE id = ANY($1)`, ids)
+			})
+			var mu sync.Mutex
+			var costs []time.Duration
+			var busy int
+			b.SetParallelism(4)
+			b.ReportAllocs()
+			b.ResetTimer()
+			b.RunParallel(func(pb *testing.PB) {
+				var mine []time.Duration
+				myBusy := 0
+				for pb.Next() {
+					id := ids[rand.IntN(players)]
+					start := time.Now()
+					err := Procedure(b.Context(), ProcedureOptions{Lock: TryAdvisoryLock(id)}, func(ctx context.Context) error {
+						v := ptable.UserGmMailTable.GetById(ctx, id)
+						v.SetStartAt(v.StartAt() + 1)
+						return nil
+					})
+					mine = append(mine, time.Since(start))
+					if errors.Is(err, ErrAdvisoryLockNotAcquired) {
+						myBusy++
+					} else if err != nil {
+						b.Error(err)
+						return
+					}
+				}
+				mu.Lock()
+				defer mu.Unlock()
+				costs, busy = append(costs, mine...), busy+myBusy
+			})
+			b.StopTimer()
+			slices.Sort(costs)
+			for _, p := range []int{50, 95, 99} {
+				b.ReportMetric(float64(costs[(len(costs)-1)*p/100].Microseconds()), fmt.Sprintf("p%d-µs", p))
+			}
+			b.ReportMetric(float64(busy)*100/float64(len(costs)), "busy%")
+			b.ReportMetric(float64(len(costs))/b.Elapsed().Seconds(), "req/s")
+		})
+	}
+}
+
+// reopenQuiet 换成不记 SQL 日志的配置，结束时换回 pdb.xml 的。
+func reopenQuiet(b *testing.B) error {
+	cfg := SchemaConfig(testSchema)
+	cfg.ShowSQL = false
+	Close()
+	b.Cleanup(func() {
+		Close()
+		if err := Init(context.Background(), testSchema); err != nil {
+			b.Error(err)
+		}
+	})
+	return Open(context.Background(), cfg)
 }
 
 // BenchmarkFormatSQL SQL 日志格式化一条语句的开销（不连库）。

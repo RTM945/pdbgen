@@ -26,6 +26,10 @@ var (
 	// ErrRowNotFound：提交前 flush 的 UPDATE / DELETE 没有命中任何行，这一行已经不在了。
 	ErrRowNotFound = errors.New("dbpool: row not found at flush")
 
+	// ErrRowChanged：事务里再次查到一行，库里的值和之前读到的不一样，而这一行在本事务里已经改过。
+	// 接着写会盖掉别人的修改，所以整个事务回滚。持有锁改的行别人改不了，只有 lock="none" 的表和绕过锁的手写 SQL 会遇到。
+	ErrRowChanged = errors.New("dbpool: row was changed by another transaction (or by handwritten SQL in this one) after it was read and modified here")
+
 	// ErrNotOpen：还没有 Open / Init（或者已经 Close）就开事务、查询。
 	ErrNotOpen = errors.New("dbpool: not open: call dbpool.Open or dbpool.Init first")
 
@@ -79,11 +83,11 @@ type Config struct {
 	// CommitTimeout 是等 COMMIT / ROLLBACK 结果的上限，默认 30s。COMMIT 等不到结果按 ErrCommitUnknown 处理。
 	CommitTimeout time.Duration
 
-	// ShowSQL 把每条语句（参数换成字面量）记一条 Info 日志，落点见 SetLogger。
+	// ShowSQL 把每条语句（参数换成字面量）记一条 Info 日志，落点见 SetLogger。调试用：日志里会有玩家的数据。
 	ShowSQL bool
 
 	// SlowSQL 大于 0 时，执行时间达到它的语句记一条 Warn，失败的语句记一条 Error，不需要打开 ShowSQL。
-	// 日志里有参数的字面量（同 ShowSQL）。
+	// 没打开 ShowSQL 时只记 SQL 模板（$1），不带参数。
 	SlowSQL time.Duration
 }
 
@@ -91,16 +95,15 @@ const defaultCommitTimeout = 30 * time.Second
 
 // SchemaConfig 取出 pdb.xml 根元素上的运行时参数。没写的属性是 0，表示用默认值（见 Config）。
 func SchemaConfig(s *readxml.Schema) Config {
-	sec := func(n int) time.Duration { return time.Duration(n) * time.Second }
 	ms := func(n int) time.Duration { return time.Duration(n) * time.Millisecond }
 	return Config{
 		URL:                             s.URL,
 		Name:                            s.Name,
 		MaxConns:                        s.PoolMaxConns,
 		MinConns:                        s.PoolMinConns,
-		MaxConnLifetime:                 sec(s.PoolMaxConnLifetime),
-		MaxConnIdleTime:                 sec(s.PoolMaxConnIdleTime),
-		HealthCheckPeriod:               sec(s.PoolHealthCheckPeriod),
+		MaxConnLifetime:                 ms(s.PoolMaxConnLifetimeMs),
+		MaxConnIdleTime:                 ms(s.PoolMaxConnIdleTimeMs),
+		HealthCheckPeriod:               ms(s.PoolHealthCheckPeriodMs),
 		AppName:                         s.AppName,
 		StatementTimeout:                ms(s.StatementTimeoutMs),
 		IdleInTransactionSessionTimeout: ms(s.IdleInTransactionSessionTimeoutMs),
@@ -279,6 +282,8 @@ func (d *DB) Query(ctx context.Context, fn func(context.Context) error) (err err
 				panic(r)
 			}
 			err = aerr
+		} else if err == nil {
+			err = ctx.Err() // 回调没理会到期、取消：和 Procedure 一样不算成功
 		}
 		if overBudget(ctx, err) {
 			err = fmt.Errorf("%w: %w", ErrTimeout, err)
@@ -305,6 +310,11 @@ type Stats struct {
 	// LockTime 是拿咨询锁那条语句的耗时（一次往返加上等锁），拿到、没拿到都记；不加锁的 Procedure 不记。
 	LockTime Histogram
 
+	// HookTime 是提交后（或回滚后）执行全部钩子的耗时，没有注册钩子的 Procedure 不记。调用方实际等的时间是
+	// ProcedureTime 加上它。HookPanics 是 panic 的钩子个数（详情在日志里）。
+	HookTime   Histogram
+	HookPanics uint64
+
 	// Pool 是 pgxpool 的统计：连接数、借连接的次数和等待时间等。没有打开时为 nil。
 	Pool *pgxpool.Stat
 }
@@ -321,9 +331,9 @@ type ProcedureStats struct {
 
 // procedureCounters 由执行 Procedure 的各个 goroutine 不加锁地累加、ReadStats 读取，所以是 atomic。
 type procedureCounters struct {
-	committed, busy, timedOut, failed, panicked, unknown atomic.Uint64
+	committed, busy, timedOut, failed, panicked, unknown, hookPanics atomic.Uint64
 
-	procedureTime, lockTime histogram
+	procedureTime, lockTime, hookTime histogram
 }
 
 // ReadStats 返回默认句柄的计数；没有打开时返回零值。
@@ -348,6 +358,8 @@ func (d *DB) Stats() Stats {
 		},
 		ProcedureTime: d.stats.procedureTime.snapshot(),
 		LockTime:      d.stats.lockTime.snapshot(),
+		HookTime:      d.stats.hookTime.snapshot(),
+		HookPanics:    d.stats.hookPanics.Load(),
 
 		Pool: d.pool.Stat(),
 	}

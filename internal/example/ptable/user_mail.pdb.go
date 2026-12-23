@@ -22,7 +22,7 @@ type Mail struct {
 	awardList string
 
 	loaded   bool   // 对应数据库里的一行：查出来的，或者 Insert 过的
-	deleted  bool   // 标记了删除，提交前 flush 成 DELETE
+	deleted  bool   // 标记了删除，提交前 flush 成 DELETE：SetXxx 会 panic
 	detached bool   // 脱离了事务：SetXxx / Delete 会 panic
 	foreign  bool   // 当前事务没有持有保护这一行的锁（uid 的值）：SetXxx / Delete 会 panic
 	dirty    uint64 // 改过、还没落库的列，第 i 位对应 updateColumnsMail[i]
@@ -64,6 +64,9 @@ func (o *Mail) Uid() int64 {
 }
 
 func (o *Mail) SetUid(v int64) {
+	if o.deleted {
+		dbctx.PanicDeleted(o)
+	}
 	if o.detached {
 		dbctx.PanicDetached(o)
 	}
@@ -81,6 +84,9 @@ func (o *Mail) ConfId() int32 {
 }
 
 func (o *Mail) SetConfId(v int32) {
+	if o.deleted {
+		dbctx.PanicDeleted(o)
+	}
 	if o.detached {
 		dbctx.PanicDetached(o)
 	}
@@ -98,6 +104,9 @@ func (o *Mail) State() int32 {
 }
 
 func (o *Mail) SetState(v int32) {
+	if o.deleted {
+		dbctx.PanicDeleted(o)
+	}
 	if o.detached {
 		dbctx.PanicDetached(o)
 	}
@@ -115,6 +124,9 @@ func (o *Mail) ReceiveAt() int64 {
 }
 
 func (o *Mail) SetReceiveAt(v int64) {
+	if o.deleted {
+		dbctx.PanicDeleted(o)
+	}
 	if o.detached {
 		dbctx.PanicDetached(o)
 	}
@@ -132,6 +144,9 @@ func (o *Mail) Params() string {
 }
 
 func (o *Mail) SetParams(v string) {
+	if o.deleted {
+		dbctx.PanicDeleted(o)
+	}
 	if o.detached {
 		dbctx.PanicDetached(o)
 	}
@@ -149,6 +164,9 @@ func (o *Mail) AwardList() string {
 }
 
 func (o *Mail) SetAwardList(v string) {
+	if o.deleted {
+		dbctx.PanicDeleted(o)
+	}
 	if o.detached {
 		dbctx.PanicDetached(o)
 	}
@@ -224,12 +242,8 @@ func (o *Mail) FlushStmt() (string, []any) {
 	)
 }
 
-func (o *Mail) FlushDone() {
-	if o.deleted {
-		o.loaded, o.deleted = false, false
-	}
-	o.dirty = 0
-}
+// FlushDone 不清 deleted：删掉的对象带着旧主键，不能再改，也不能当新对象 Insert。
+func (o *Mail) FlushDone() { o.dirty = 0 }
 
 func scanMail(s dbctx.Scanner) (*Mail, error) {
 	o := &Mail{loaded: true}

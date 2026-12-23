@@ -5,7 +5,7 @@ package selectmisuse
 import (
 	"context"
 
-	"pdbgen/ptable"
+	"pdbgen/internal/example/ptable"
 )
 
 func misuse(ctx context.Context, uid, big int64) {

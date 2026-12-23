@@ -10,7 +10,6 @@
 package main
 
 import (
-	"cmp"
 	"context"
 	"errors"
 	"flag"
@@ -39,6 +38,7 @@ type DBColumn struct {
 	DataType   string
 	IsNullable bool
 	IsIdentity bool
+	HasDefault bool
 }
 
 type DBPrimaryKey struct {
@@ -51,6 +51,8 @@ type DBIndex struct {
 	Unique  bool
 	Columns []string
 	Where   string // 部分索引的条件，pg_get_expr 反解出来的；普通索引为空
+	Def     string // pg_get_indexdef 里 USING 后面的部分：btree (uid, conf_id)
+	Invalid bool   // CREATE INDEX CONCURRENTLY 失败或者还没建完：查询用不上，唯一约束也不可靠
 }
 
 func main() {
@@ -123,90 +125,11 @@ func connect(ctx context.Context, url string) (*pgx.Conn, error) {
 	return pgx.ConnectConfig(ctx, cfg)
 }
 
-// at 是错误信息开头的位置：pdb.xml:12:。schema 不是从文件读的（测试里拼的）时为空。
-func at(schema *readxml.Schema, line int) string {
-	if schema.File == "" {
-		return ""
-	}
-	return fmt.Sprintf("%s:%d: ", schema.File, line)
-}
-
-// maxIdentifier 是 PostgreSQL 标识符的最大字节数（NAMEDATALEN - 1）。更长的名字建对象时会被截断（只给一个 NOTICE），
-// 之后按全名就找不到它了：每次都会重新生成 CREATE INDEX，也永远不会检查它的定义。
-const maxIdentifier = 63
-
-// checkNames 检查 DDL 里要用的名字：都不超过 63 字节；表、主键、索引的名字在 schema 里不重复
-// （它们在 PostgreSQL 里共用一个命名空间）。所有问题一次报出来。
-func checkNames(schema *readxml.Schema) error {
+// checkSchema 检查 schema 的定义（readxml.Check，和 genbean 用同一份规则），所有问题一次报出来。
+func checkSchema(schema *readxml.Schema) error {
 	var errs []string
-	tooLong := func(line int, what, name, hint string) {
-		if len(name) > maxIdentifier {
-			errs = append(errs, at(schema, line)+fmt.Sprintf("%s %q is %d bytes long, over the PostgreSQL limit of %d%s", what, name, len(name), maxIdentifier, hint))
-		}
-	}
-	type owner struct {
-		what string
-		line int
-	}
-	names := make(map[string]owner)
-	unique := func(line int, what, name string) {
-		if other, ok := names[name]; ok {
-			errs = append(errs, at(schema, line)+fmt.Sprintf("%s %q has the same name as the %s on line %d (tables, primary keys and indexes share names in a schema)", what, name, other.what, other.line))
-			return
-		}
-		names[name] = owner{what, line}
-	}
-
-	tooLong(1, "schema", schema.Schema, "")
-	for _, t := range schema.Tables {
-		tooLong(t.Line, "table name", t.Name, "")
-		unique(t.Line, "table", t.Name)
-		if bean, err := readxml.FindBean(schema, t.Bean); err == nil {
-			for _, v := range bean.Variables {
-				tooLong(v.Line, "column name", readxml.SnakeCase(v.Name), "")
-			}
-		}
-		if t.PrimaryKey != nil {
-			name := primaryKeyName(t)
-			tooLong(t.PrimaryKey.Line, "primary key name", name, "; set a shorter one with <primaryKey name=\"...\">")
-			unique(t.PrimaryKey.Line, "primary key", name)
-		}
-		for _, index := range t.Indexes {
-			name := indexName(t, index)
-			tooLong(index.Line, "index name", name, "; set a shorter one with <index name=\"...\">")
-			unique(index.Line, "index", name)
-		}
-	}
-	// 分区由服务建（生成的 CreatePartitions），名字是 <表名>_YYYYMMDD
-	for _, t := range schema.Tables {
-		if t.Partition == nil {
-			continue
-		}
-		tooLong(t.Line, "partition name", t.Name+"_00000000", "; use a shorter table name")
-	}
-	if len(errs) > 0 {
-		return errors.New(strings.Join(errs, "\n"))
-	}
-	return nil
-}
-
-// checkPartitions 检查分区表的写法（readxml.CheckPartition），所有问题一次报出来。
-func checkPartitions(schema *readxml.Schema) error {
-	var errs []string
-	for _, t := range schema.Tables {
-		if t.Partition == nil {
-			continue
-		}
-		bean, err := readxml.FindBean(schema, t.Bean)
-		if err != nil {
-			continue // 后面生成这张表时会报
-		}
-		if t.PrimaryKey == nil {
-			errs = append(errs, at(schema, t.Line)+fmt.Sprintf("table %s: missing <primaryKey>", t.Name))
-		}
-		for _, p := range readxml.CheckPartition(bean, t) {
-			errs = append(errs, at(schema, p.Line)+fmt.Sprintf("table %s: %s", t.Name, p.Message))
-		}
+	for _, p := range readxml.Check(schema) {
+		errs = append(errs, schema.At(p.Line)+p.Message)
 	}
 	if len(errs) > 0 {
 		return errors.New(strings.Join(errs, "\n"))
@@ -239,7 +162,7 @@ func checkPartitionKey(schema *readxml.Schema, table readxml.Table, dbTable *DBT
 		return "PARTITION BY " + s
 	}
 	return fmt.Errorf("%stable %s partition mismatch: db=%s xml=%s (the partitioning of an existing table cannot be changed; create a new table and move the data)",
-		at(schema, table.Line), table.Name, show(dbTable.Partition), show(want))
+		schema.At(table.Line), table.Name, show(dbTable.Partition), show(want))
 }
 
 // snakeColumns 把变量名换成列名。
@@ -263,7 +186,7 @@ func generate(ctx context.Context, schema *readxml.Schema, conn *pgx.Conn) (stri
 // tablesFromSchema 返回 base 这份 pdb.xml 用 genddl 建出来的库里 schemaName 下的表结构，和 inspectDatabase 读出来的一样
 // （TestTablesFromSchemaMatchDatabase 核对）：-base 不连库时拿它当库里现有的。base 的 schema 不是 schemaName 时那里没有表。
 func tablesFromSchema(base *readxml.Schema, schemaName string) (map[string]*DBTable, error) {
-	if err := cmp.Or(checkNames(base), checkPartitions(base)); err != nil {
+	if err := checkSchema(base); err != nil {
 		return nil, err
 	}
 	result := make(map[string]*DBTable)
@@ -273,7 +196,7 @@ func tablesFromSchema(base *readxml.Schema, schemaName string) (map[string]*DBTa
 	for _, table := range base.Tables {
 		bean, err := readxml.FindBean(base, table.Bean)
 		if err != nil {
-			return nil, fmt.Errorf("%stable %s: %w", at(base, table.Line), table.Name, err)
+			return nil, fmt.Errorf("%stable %s: %w", base.At(table.Line), table.Name, err)
 		}
 		dbTable := &DBTable{
 			Name:      table.Name,
@@ -282,30 +205,32 @@ func tablesFromSchema(base *readxml.Schema, schemaName string) (map[string]*DBTa
 			Partition: partitionKey(table),
 		}
 		for _, v := range bean.Variables {
-			columnType, _, err := sqlType(v.Type)
+			columnType, defaultValue, err := sqlType(v.Type)
 			if err != nil {
-				return nil, fmt.Errorf("%stable %s column %s: %w", at(base, v.Line), table.Name, v.Name, err)
+				return nil, fmt.Errorf("%stable %s column %s: %w", base.At(v.Line), table.Name, v.Name, err)
 			}
 			name := readxml.SnakeCase(v.Name)
+			identity := table.PrimaryKey.AutoIncrement && v.Name == table.PrimaryKey.Variable
 			dbTable.Columns[name] = DBColumn{
 				Name:       name,
 				DataType:   normalizeDBType(columnType),
-				IsIdentity: table.PrimaryKey != nil && table.PrimaryKey.AutoIncrement && v.Name == table.PrimaryKey.Variable,
+				IsIdentity: identity,
+				HasDefault: defaultValue != "" && !identity,
 			}
 		}
 		if table.PrimaryKey != nil {
-			name, columns := primaryKeyName(table), snakeColumns(table.PrimaryKey.Variables())
+			name, columns := table.PrimaryKeyName(), snakeColumns(table.PrimaryKey.Variables())
 			dbTable.PrimaryKey = &DBPrimaryKey{Name: name, Columns: columns}
 			// 主键约束自带一个同名的唯一索引，inspectDatabase 读索引时也会读到它
-			dbTable.Indexes[name] = DBIndex{Name: name, Unique: true, Columns: columns}
+			dbTable.Indexes[name] = DBIndex{Name: name, Unique: true, Columns: columns, Def: indexDef(columns)}
 		}
 		for _, index := range table.Indexes {
 			columns, where, err := indexDefinition(base, table, index)
 			if err != nil {
 				return nil, err
 			}
-			name := indexName(table, index)
-			dbTable.Indexes[name] = DBIndex{Name: name, Unique: index.Unique, Columns: columns, Where: where}
+			name := table.IndexName(index)
+			dbTable.Indexes[name] = DBIndex{Name: name, Unique: index.Unique, Columns: columns, Where: where, Def: indexDef(columns)}
 		}
 		result[table.Name] = dbTable
 	}
@@ -314,7 +239,7 @@ func tablesFromSchema(base *readxml.Schema, schemaName string) (map[string]*DBTa
 
 // generateFrom 按库里现有的表结构 dbTables 生成 DDL。输出包在 BEGIN / COMMIT 里：中途有一条失败，整个脚本都不生效。
 func generateFrom(schema *readxml.Schema, dbTables map[string]*DBTable) (string, error) {
-	if err := cmp.Or(checkNames(schema), checkPartitions(schema)); err != nil {
+	if err := checkSchema(schema); err != nil {
 		return "", err
 	}
 
@@ -330,7 +255,7 @@ func generateFrom(schema *readxml.Schema, dbTables map[string]*DBTable) (string,
 	)
 
 	for _, table := range schema.Tables {
-		dbTable, exists := dbTables[table.Name]
+		_, exists := dbTables[table.Name]
 
 		b.WriteString(
 			fmt.Sprintf(
@@ -351,7 +276,7 @@ func generateFrom(schema *readxml.Schema, dbTables map[string]*DBTable) (string,
 			continue
 		}
 
-		if err := generateAlterDDL(&b, schema, table, dbTable); err != nil {
+		if err := generateAlterDDL(&b, schema, table, dbTables); err != nil {
 			return "", err
 		}
 
@@ -424,7 +349,8 @@ SELECT
 		  AND a.attname = column_name
 	) ELSE data_type END,
 	is_nullable,
-	is_identity
+	is_identity,
+	column_default IS NOT NULL
 FROM information_schema.columns
 WHERE table_schema = $1
 ORDER BY table_name, ordinal_position
@@ -442,6 +368,7 @@ ORDER BY table_name, ordinal_position
 			dataType   string
 			nullable   string
 			identity   string
+			hasDefault bool
 		)
 
 		if err := rows.Scan(
@@ -450,6 +377,7 @@ ORDER BY table_name, ordinal_position
 			&dataType,
 			&nullable,
 			&identity,
+			&hasDefault,
 		); err != nil {
 			rows.Close()
 			return nil, err
@@ -465,6 +393,7 @@ ORDER BY table_name, ordinal_position
 			DataType:   normalizeDBType(dataType),
 			IsNullable: nullable == "YES",
 			IsIdentity: identity == "YES",
+			HasDefault: hasDefault,
 		}
 	}
 
@@ -543,8 +472,11 @@ SELECT
 	t.relname AS table_name,
 	i.relname AS index_name,
 	x.indisunique,
-	array_agg(a.attname ORDER BY k.ord),
-	COALESCE(pg_get_expr(x.indpred, x.indrelid), '')
+	-- 表达式不是列，attnum 是 0，对不上 pg_attribute
+	array_agg(COALESCE(a.attname::text, '(expression)') ORDER BY k.ord),
+	COALESCE(pg_get_expr(x.indpred, x.indrelid), ''),
+	substring(pg_get_indexdef(i.oid) FROM ' USING (.*)'),
+	NOT x.indisvalid
 FROM pg_class t
 JOIN pg_namespace n
 	ON n.oid = t.relnamespace
@@ -565,7 +497,9 @@ GROUP BY
 	t.relname,
 	i.relname,
 	x.indisunique,
-	COALESCE(pg_get_expr(x.indpred, x.indrelid), '')
+	COALESCE(pg_get_expr(x.indpred, x.indrelid), ''),
+	i.oid,
+	x.indisvalid
 `,
 		schemaName,
 	)
@@ -580,6 +514,8 @@ GROUP BY
 			unique    bool
 			columns   []string
 			where     string
+			def       string
+			invalid   bool
 		)
 
 		if err := rows.Scan(
@@ -588,6 +524,8 @@ GROUP BY
 			&unique,
 			&columns,
 			&where,
+			&def,
+			&invalid,
 		); err != nil {
 			rows.Close()
 			return nil, err
@@ -603,6 +541,8 @@ GROUP BY
 			Unique:  unique,
 			Columns: columns,
 			Where:   where,
+			Def:     def,
+			Invalid: invalid,
 		}
 	}
 
@@ -619,7 +559,7 @@ GROUP BY
 func generateMissingTableDDL(b *strings.Builder, schema *readxml.Schema, table readxml.Table) error {
 	bean, err := readxml.FindBean(schema, table.Bean)
 	if err != nil {
-		return fmt.Errorf("%stable %s: %w", at(schema, table.Line), table.Name, err)
+		return fmt.Errorf("%stable %s: %w", schema.At(table.Line), table.Name, err)
 	}
 
 	// CREATE TABLE
@@ -633,7 +573,7 @@ func generateMissingTableDDL(b *strings.Builder, schema *readxml.Schema, table r
 	for i, v := range bean.Variables {
 		columnType, defaultValue, err := sqlType(v.Type)
 		if err != nil {
-			return fmt.Errorf("%stable %s column %s: %w", at(schema, v.Line), table.Name, v.Name, err)
+			return fmt.Errorf("%stable %s column %s: %w", schema.At(v.Line), table.Name, v.Name, err)
 		}
 		if table.PrimaryKey != nil &&
 			v.Name == table.PrimaryKey.Variable &&
@@ -676,7 +616,7 @@ func generateMissingTableDDL(b *strings.Builder, schema *readxml.Schema, table r
 
 	// PRIMARY KEY / IDENTITY
 	if table.PrimaryKey != nil {
-		if err := generatePrimaryKeyDDL(b, schema, table); err != nil {
+		if err := generatePrimaryKeyDDL(b, schema, table, table.PrimaryKey.AutoIncrement); err != nil {
 			return err
 		}
 	}
@@ -697,12 +637,13 @@ func generatePrimaryKeyDDL(
 	b *strings.Builder,
 	schema *readxml.Schema,
 	table readxml.Table,
+	addIdentity bool,
 ) error {
 	pk := table.PrimaryKey
 
 	var actions []string
 
-	if pk.AutoIncrement {
+	if addIdentity {
 		identity := fmt.Sprintf(
 			"ALTER COLUMN %s ADD GENERATED ALWAYS AS IDENTITY",
 			quoteIdent(readxml.SnakeCase(pk.Variable)),
@@ -710,7 +651,7 @@ func generatePrimaryKeyDDL(
 
 		options, err := identityOptions(pk.Start, pk.Step)
 		if err != nil {
-			return fmt.Errorf("%stable %s primary key: %w", at(schema, pk.Line), table.Name, err)
+			return fmt.Errorf("%stable %s primary key: %w", schema.At(pk.Line), table.Name, err)
 		}
 		identity += options
 
@@ -721,7 +662,7 @@ func generatePrimaryKeyDDL(
 		actions,
 		fmt.Sprintf(
 			"ADD CONSTRAINT %s PRIMARY KEY (%s)",
-			quoteIdent(primaryKeyName(table)),
+			quoteIdent(table.PrimaryKeyName()),
 			strings.Join(quoteIdents(snakeColumns(pk.Variables())), ", "),
 		),
 	)
@@ -754,7 +695,7 @@ func generateIndexDDL(
 	}
 
 	b.WriteString("INDEX IF NOT EXISTS ")
-	b.WriteString(quoteIdent(indexName(table, index)))
+	b.WriteString(quoteIdent(table.IndexName(index)))
 
 	b.WriteString(" ON ")
 	b.WriteString(quoteIdent(schema.Schema))
@@ -817,6 +758,9 @@ func indexDefinition(schema *readxml.Schema, table readxml.Table, index readxml.
 	return columns, readxml.WhereSQL(conds, quoteIdent), nil
 }
 
+// indexDef 是 genddl 建出来的索引在 pg_get_indexdef 里的写法，去掉引号：它只给需要引号的列名加引号。
+func indexDef(columns []string) string { return "btree (" + strings.Join(columns, ", ") + ")" }
+
 // normalizePredicate 把条件 SQL 化成可比较的形式。PostgreSQL 存的是自己反解的写法：
 // "x" = 0 存成 (x = 0)，-1 存成 '-1'::integer，所以去掉括号、引号和类型转换再比。
 // 条件只有 bool 列和整数常量，去掉这些不会把两个不同的条件变成一样。
@@ -825,38 +769,11 @@ func normalizePredicate(s string) string {
 	return strings.ToLower(strings.Join(strings.Fields(s), " "))
 }
 
-func indexName(table readxml.Table, index readxml.Index) string {
-	if index.Name != "" {
-		return index.Name
-	}
-	if index.Where != "" {
-		return fmt.Sprintf("idx_%s_where_%s", table.Name, readxml.SnakeCase(index.Method))
-	}
-
-	var columns []string
-
-	for _, column := range readxml.SplitTrimSpace(index.Variable) {
-		columns = append(columns, readxml.SnakeCase(column))
-	}
-
-	return fmt.Sprintf("idx_%s_%s", table.Name, strings.Join(columns, "_"))
-}
-
-func primaryKeyName(table readxml.Table) string {
-	if table.PrimaryKey.Name != "" {
-		return table.PrimaryKey.Name
-	}
-	return fmt.Sprintf(
-		"pk_%s_%s",
-		table.Name,
-		strings.Join(snakeColumns(table.PrimaryKey.Variables()), "_"),
-	)
-}
-
-func generateAlterDDL(b *strings.Builder, schema *readxml.Schema, table readxml.Table, dbTable *DBTable) error {
+func generateAlterDDL(b *strings.Builder, schema *readxml.Schema, table readxml.Table, dbTables map[string]*DBTable) error {
+	dbTable := dbTables[table.Name]
 	bean, err := readxml.FindBean(schema, table.Bean)
 	if err != nil {
-		return fmt.Errorf("%stable %s: %w", at(schema, table.Line), table.Name, err)
+		return fmt.Errorf("%stable %s: %w", schema.At(table.Line), table.Name, err)
 	}
 
 	if err := checkPartitionKey(schema, table, dbTable); err != nil {
@@ -879,9 +796,14 @@ func generateAlterDDL(b *strings.Builder, schema *readxml.Schema, table readxml.
 				return err
 			}
 
+			if table.PrimaryKey.AutoIncrement && variable.Name == table.PrimaryKey.Variable {
+				return fmt.Errorf("%stable %s column %s: cannot add an auto-increment primary key column to an existing table; add it and number the rows by hand, then run genddl again",
+					schema.At(variable.Line), table.Name, columnName)
+			}
+
 			if defaultValue == "" {
 				return fmt.Errorf("%stable %s column %s: cannot add a %s column to an existing table because it has no default value; add it and fill it by hand, then run genddl again",
-					at(schema, variable.Line), table.Name, columnName, columnType)
+					schema.At(variable.Line), table.Name, columnName, columnType)
 			}
 
 			addColumns = append(
@@ -904,11 +826,11 @@ func generateAlterDDL(b *strings.Builder, schema *readxml.Schema, table readxml.
 		}
 
 		if normalizeDBType(existing.DataType) != normalizeDBType(expectedType) {
-			return fmt.Errorf("%stable %s column %s type mismatch: db=%s xml=%s", at(schema, variable.Line), table.Name, columnName, existing.DataType, expectedType)
+			return fmt.Errorf("%stable %s column %s type mismatch: db=%s xml=%s", schema.At(variable.Line), table.Name, columnName, existing.DataType, expectedType)
 		}
 
 		if existing.IsNullable {
-			return fmt.Errorf("%stable %s column %s is nullable, XML requires NOT NULL", at(schema, variable.Line), table.Name, columnName)
+			return fmt.Errorf("%stable %s column %s is nullable, XML requires NOT NULL", schema.At(variable.Line), table.Name, columnName)
 		}
 	}
 
@@ -927,31 +849,35 @@ func generateAlterDDL(b *strings.Builder, schema *readxml.Schema, table readxml.
 	// ------------------------------------------------------------
 
 	if table.PrimaryKey != nil {
+		pkColumn := dbTable.Columns[readxml.SnakeCase(table.PrimaryKey.Variable)]
+		addIdentity := table.PrimaryKey.AutoIncrement && !pkColumn.IsIdentity
+		if addIdentity && pkColumn.HasDefault {
+			return fmt.Errorf("%stable %s primary key column %s has a DEFAULT (serial?), so it cannot become an identity column; drop the default by hand, then run genddl again",
+				schema.At(table.PrimaryKey.Line), table.Name, pkColumn.Name)
+		}
 		if dbTable.PrimaryKey == nil {
-			if err := generatePrimaryKeyDDL(b, schema, table); err != nil {
+			if err := generatePrimaryKeyDDL(b, schema, table, addIdentity); err != nil {
 				return err
 			}
 		} else {
-			if dbTable.PrimaryKey.Name != primaryKeyName(table) {
-				return fmt.Errorf("%stable %s primary key name mismatch: db=%s xml=%s", at(schema, table.PrimaryKey.Line), table.Name, dbTable.PrimaryKey.Name, primaryKeyName(table))
+			if dbTable.PrimaryKey.Name != table.PrimaryKeyName() {
+				return fmt.Errorf("%stable %s primary key name mismatch: db=%s xml=%s", schema.At(table.PrimaryKey.Line), table.Name, dbTable.PrimaryKey.Name, table.PrimaryKeyName())
 			}
 
 			expected := snakeColumns(table.PrimaryKey.Variables())
 
 			if !slices.Equal(dbTable.PrimaryKey.Columns, expected) {
-				return fmt.Errorf("%stable %s primary key columns mismatch: db=%v xml=%v", at(schema, table.PrimaryKey.Line), table.Name, dbTable.PrimaryKey.Columns, expected)
+				return fmt.Errorf("%stable %s primary key columns mismatch: db=%v xml=%v", schema.At(table.PrimaryKey.Line), table.Name, dbTable.PrimaryKey.Columns, expected)
 			}
 		}
 
-		if table.PrimaryKey.AutoIncrement {
+		if addIdentity {
 			columnName := readxml.SnakeCase(table.PrimaryKey.Variable)
 
-			column := dbTable.Columns[columnName]
-
-			if !column.IsIdentity {
+			if dbTable.PrimaryKey != nil { // 没有主键时上面已经和主键一起加了
 				options, err := identityOptions(table.PrimaryKey.Start, table.PrimaryKey.Step)
 				if err != nil {
-					return fmt.Errorf("%stable %s primary key: %w", at(schema, table.PrimaryKey.Line), table.Name, err)
+					return fmt.Errorf("%stable %s primary key: %w", schema.At(table.PrimaryKey.Line), table.Name, err)
 				}
 
 				identity := "ALTER COLUMN " + quoteIdent(columnName) +
@@ -965,6 +891,7 @@ func generateAlterDDL(b *strings.Builder, schema *readxml.Schema, table readxml.
 					identity,
 				)
 			}
+			b.WriteString(advanceIdentitySQL(schema.Schema, table, columnName))
 		}
 	}
 
@@ -973,9 +900,17 @@ func generateAlterDDL(b *strings.Builder, schema *readxml.Schema, table readxml.
 	// ------------------------------------------------------------
 
 	for _, index := range table.Indexes {
-		existing, exists := dbTable.Indexes[indexName(table, index)]
+		existing, exists := dbTable.Indexes[table.IndexName(index)]
 
 		if !exists {
+			// 索引的名字在 schema 里是公用的：建在别的表上的同名索引会让 CREATE INDEX IF NOT EXISTS 什么都不做
+			for _, other := range dbTables {
+				if _, ok := other.Indexes[table.IndexName(index)]; ok {
+					return fmt.Errorf("%stable %s: table %s already has an index named %s; set another one with <index name=\"...\">",
+						schema.At(index.Line), table.Name, other.Name, table.IndexName(index))
+				}
+			}
+			b.WriteString("-- This blocks writes to the table until it is done. For a large table, run it by itself as CREATE INDEX CONCURRENTLY instead.\n")
 			if err := generateIndexDDL(b, schema, table, index); err != nil {
 				return err
 			}
@@ -992,12 +927,32 @@ func generateAlterDDL(b *strings.Builder, schema *readxml.Schema, table readxml.
 		if existing.Unique != index.Unique || !slices.Equal(existing.Columns, expectedColumns) ||
 			normalizePredicate(existing.Where) != normalizePredicate(expectedWhere) {
 			return fmt.Errorf("%stable %s index %s definition mismatch: db unique=%v columns=%v where=%q, xml unique=%v columns=%v where=%q",
-				at(schema, index.Line), table.Name, indexName(table, index),
+				schema.At(index.Line), table.Name, table.IndexName(index),
 				existing.Unique, existing.Columns, existing.Where, index.Unique, expectedColumns, expectedWhere)
+		}
+		// 列、唯一、条件都对得上，还可能不是 btree、带 DESC 或者别的运算符类、排序规则。后面的 WITH (fillfactor=...) 不管
+		if want := indexDef(expectedColumns); !strings.HasPrefix(strings.ReplaceAll(existing.Def, `"`, ""), want) {
+			return fmt.Errorf("%stable %s index %s definition mismatch: db=%q xml=%q", schema.At(index.Line), table.Name, table.IndexName(index), existing.Def, want)
+		}
+		if existing.Invalid {
+			return fmt.Errorf("%stable %s index %s is INVALID (CREATE INDEX CONCURRENTLY failed or is still running); wait for it, or drop the index and create it again",
+				schema.At(index.Line), table.Name, table.IndexName(index))
 		}
 	}
 
 	return nil
+}
+
+// advanceIdentitySQL 让刚加上的 identity 从已有的行后面接着发：ADD GENERATED 不看表里的数据，从 START 开始会撞上已有的主键。
+// 下一个值仍然是 start 加整数个 step；空表、已有的值都在 start 前面时没有行满足 HAVING，保持从 start 开始。
+func advanceIdentitySQL(schemaName string, table readxml.Table, column string) string {
+	start, step := max(table.PrimaryKey.Start, 1), max(table.PrimaryKey.Step, 1)
+	name := quoteIdent(schemaName) + "." + quoteIdent(table.Name)
+	col := quoteIdent(column)
+	return fmt.Sprintf(
+		"SELECT setval(pg_get_serial_sequence('%s', '%s'), %d + ((max(%s) - %d) / %d + 1) * %d, false)\nFROM %s\nHAVING max(%s) >= %d;\n\n",
+		strings.ReplaceAll(name, "'", "''"), column, start, col, start, step, step, name, col, start,
+	)
 }
 
 // identityOptions 生成 ADD GENERATED ALWAYS AS IDENTITY 后面的选项。

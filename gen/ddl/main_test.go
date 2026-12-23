@@ -37,7 +37,7 @@ func diffTables(want, got map[string]*DBTable) string {
 		}
 		for indexName, wi := range w.Indexes {
 			gi, ok := g.Indexes[indexName]
-			if !ok || wi.Unique != gi.Unique || !reflect.DeepEqual(wi.Columns, gi.Columns) ||
+			if !ok || wi.Unique != gi.Unique || !strings.HasPrefix(strings.ReplaceAll(gi.Def, `"`, ""), wi.Def) || wi.Invalid != gi.Invalid || !reflect.DeepEqual(wi.Columns, gi.Columns) ||
 				normalizePredicate(wi.Where) != normalizePredicate(gi.Where) {
 				return fmt.Sprintf("表 %s 的索引 %s want=%v got=%v", name, indexName, wi, gi)
 			}
@@ -273,14 +273,14 @@ func TestCheckNames(t *testing.T) {
 			Indexes:    []readxml.Index{long},
 		}},
 	}
-	err := checkNames(s)
+	err := checkSchema(s)
 	if err == nil {
 		t.Fatal("应该报错")
 	}
 	for _, want := range []string{
-		`pdb.xml:8: primary key name "pk_user_activity_reward_progress_for_the_spring_festival_event_id" is 65 bytes long`,
+		`pdb.xml:8: table "user_activity_reward_progress_for_the_spring_festival_event": primary key name "pk_user_activity_reward_progress_for_the_spring_festival_event_id" is 65 bytes long`,
 		`<primaryKey name="...">`,
-		`pdb.xml:9: index name`, `<index name="...">`,
+		`: index name "idx_user_activity`, "pdb.xml:9: ", `<index name="...">`,
 	} {
 		if !strings.Contains(err.Error(), want) {
 			t.Errorf("错误里应该有 %q，实际:\n%v", want, err)
@@ -289,12 +289,12 @@ func TestCheckNames(t *testing.T) {
 
 	s.Tables[0].PrimaryKey.Name = "pk_reward_progress"
 	s.Tables[0].Indexes[0].Name = "idx_reward_progress_uid"
-	if err := checkNames(s); err != nil {
+	if err := checkSchema(s); err != nil {
 		t.Fatalf("起了短名字之后应该通过: %v", err)
 	}
 
 	s.Tables[0].Indexes[0].Name = s.Tables[0].Name
-	if err := checkNames(s); err == nil || !strings.Contains(err.Error(), "has the same name as") {
+	if err := checkSchema(s); err == nil || !strings.Contains(err.Error(), "has the same name as") {
 		t.Fatalf("索引和表重名应该报错，实际: %v", err)
 	}
 }
@@ -302,7 +302,7 @@ func TestCheckNames(t *testing.T) {
 // TestGenerateAgainstDatabase 在真实 PG 的临时 schema 里跑一遍完整的流程：建表、再跑一遍什么都不用做、
 // 加列加索引、定义对不上时报错。PDBGEN_REQUIRE_DB=1 时连不上库直接失败。
 func TestGenerateAgainstDatabase(t *testing.T) {
-	base, err := readxml.LoadSchema("../../pdb.xml")
+	base, err := readxml.LoadSchema("../../internal/example/pdb.xml")
 	if err != nil {
 		t.Fatal(err)
 	}

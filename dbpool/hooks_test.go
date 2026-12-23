@@ -10,7 +10,7 @@ import (
 	"time"
 
 	"pdbgen/dbctx"
-	"pdbgen/ptable"
+	"pdbgen/internal/example/ptable"
 )
 
 // TestRunHooksInOrder 钩子按注册顺序执行。
@@ -255,5 +255,32 @@ func TestAfterCommitHooksRunInRegistrationOrder(t *testing.T) {
 
 	if !reflect.DeepEqual(order, []string{"first", "second"}) {
 		t.Fatalf("钩子应该按注册顺序执行，实际: %v", order)
+	}
+}
+
+// TestHookStats 钩子的耗时和 panic 个数单独统计：ProcedureTime 不含钩子。没有钩子的 Procedure 不记。
+func TestHookStats(t *testing.T) {
+	setupTestDB(t)
+	useLogger(t, slog.New(slog.DiscardHandler))
+	before := ReadStats()
+	for _, hooks := range [][]func(context.Context){
+		nil,
+		{func(context.Context) { time.Sleep(20 * time.Millisecond) }, func(context.Context) { panic("boom") }},
+	} {
+		if err := WithTx(t.Context(), func(ctx context.Context) error {
+			for _, fn := range hooks {
+				dbctx.AfterCommit(ctx, fn)
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	after := ReadStats()
+	if n, sum := after.HookTime.Count-before.HookTime.Count, after.HookTime.Sum-before.HookTime.Sum; n != 1 || sum < 20*time.Millisecond {
+		t.Errorf("应该记一次、不少于 20ms，实际 %d 次 %v", n, sum)
+	}
+	if n := after.HookPanics - before.HookPanics; n != 1 {
+		t.Errorf("应该记一次 panic，实际 %d", n)
 	}
 }

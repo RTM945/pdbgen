@@ -9,7 +9,7 @@ import (
 	"time"
 
 	"pdbgen/dbctx"
-	"pdbgen/ptable"
+	"pdbgen/internal/example/ptable"
 )
 
 // 这个文件验证 pdb.xml 的 lock（docs/design.md 2.8）：user_mail 声明了 lock="uid"，
@@ -194,5 +194,35 @@ func TestLostUpdateIsCaught(t *testing.T) {
 	}
 	if got := mailState(t, ctx, mailB); got != 2 {
 		t.Fatalf("只有 B 的修改落库，期望 state=2，实际 %d", got)
+	}
+}
+
+// TestOwnershipTransfer 把自己的行转给别的玩家（改 lock 列）只要持有自己的锁；提交之后这一行归对方，自己就改不了了。
+func TestOwnershipTransfer(t *testing.T) {
+	setupTestDB(t)
+	ctx := t.Context()
+	from := time.Now().UnixNano() + 400
+	to := from + 1
+	defer cleanupMail(t, ctx, from, to)
+	id := seedMail(t, ctx, from)
+	if err := withUID(ctx, from, func(ctx context.Context) error {
+		m := ptable.UserMailTable.GetById(ctx, id)
+		m.SetUid(to)
+		m.SetState(2)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	mustPanic(t, "does not hold that lock", func() {
+		_ = withUID(ctx, from, func(ctx context.Context) error { ptable.UserMailTable.GetById(ctx, id).SetState(3); return nil })
+	})
+	if err := withUID(ctx, to, func(ctx context.Context) error {
+		ptable.UserMailTable.GetById(ctx, id).SetState(4)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got := mailState(t, ctx, id); got != 4 {
+		t.Errorf("期望 state=4，实际 %d", got)
 	}
 }

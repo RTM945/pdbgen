@@ -7,11 +7,11 @@ import (
 
 // TestLoadSchemaRepoFile 仓库里的 pdb.xml 能读，值和行号都对。
 func TestLoadSchemaRepoFile(t *testing.T) {
-	s, err := LoadSchema("../pdb.xml")
+	s, err := LoadSchema("../internal/example/pdb.xml")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if s.File != "../pdb.xml" || s.Package != "ptable" || s.PoolMaxConns != 100 || s.LockTimeoutMs != 1000 || !s.ShowSQL {
+	if s.File != "../internal/example/pdb.xml" || s.Package != "ptable" || s.PoolMaxConns != 100 || s.LockTimeoutMs != 1000 || !s.ShowSQL {
 		t.Fatalf("根元素的属性没读对: %+v", s)
 	}
 	if len(s.Beans) == 0 || len(s.Tables) == 0 {
@@ -26,7 +26,7 @@ func TestLoadSchemaRepoFile(t *testing.T) {
 		if tb.Line == 0 || tb.PrimaryKey == nil || tb.PrimaryKey.Line <= tb.Line {
 			t.Fatalf("table %s 的行号不对: %+v", tb.Name, tb)
 		}
-		if want := map[string]string{"user": "id", "user_red_envelope": NoLock, "user_mail": "uid", "user_gm_mail": NoLock}[tb.Name]; tb.Lock != want {
+		if want := map[string]string{"user": "id", "user_red_envelope": "uid", "user_mail": "uid", "user_gm_mail": NoLock}[tb.Name]; tb.Lock != want {
 			t.Fatalf("table %s 的 lock 应该是 %q，实际 %q", tb.Name, want, tb.Lock)
 		}
 	}

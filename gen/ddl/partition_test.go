@@ -38,7 +38,7 @@ const byCreatedAt = `<partition variable="createdAt" days="30"/>`
 // TestGeneratePartitionedAgainstDatabase 分区表在真实 PG 上：建父表、挂上分区后再跑都无事可做（分区不当成表，
 // 父表的索引读得到）、加列传到分区、分区方式对不上报错。
 func TestGeneratePartitionedAgainstDatabase(t *testing.T) {
-	base, err := readxml.LoadSchema("../../pdb.xml")
+	base, err := readxml.LoadSchema("../../internal/example/pdb.xml")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -133,11 +133,11 @@ func TestPartitionNames(t *testing.T) {
 	s := partitionSchema(t, "public", byCreatedAt, "")
 	s.Tables[0].Name = strings.Repeat("m", 55) // 加上 _YYYYMMDD 是 64
 	s.Tables[0].Indexes = nil
-	if err := checkNames(s); err == nil || !strings.Contains(err.Error(), "partition name") {
+	if err := checkSchema(s); err == nil || !strings.Contains(err.Error(), "partition name") {
 		t.Errorf("分区名超长应该报错，实际: %v", err)
 	}
 	s = partitionSchema(t, "public", `<partition variable="uid" days="0"/>`, "")
-	if _, err := generateFrom(s, nil); err == nil || !strings.Contains(err.Error(), "pdb.xml:9: table msg: <partition> days=0 must be") {
+	if _, err := generateFrom(s, nil); err == nil || !strings.Contains(err.Error(), "pdb.xml:9: table \"msg\": <partition> days=0 must be") {
 		t.Errorf("days 不对应该报错，实际: %v", err)
 	}
 }

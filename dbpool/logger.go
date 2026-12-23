@@ -37,7 +37,7 @@ func log() *slog.Logger {
 // cost 因此包含调用方逐行 Scan 的时间，不包含等池里连接的时间。
 type sqlTracer struct {
 	beginSQL string        // 事务的 BEGIN（DB.beginSQL），不慢、没失败时不记
-	showAll  bool          // Config.ShowSQL：每条语句都记
+	showAll  bool          // Config.ShowSQL：每条语句都记，带参数的字面量；没打开时只记 SQL 模板
 	slow     time.Duration // Config.SlowSQL：达到它的记 Warn，0 表示不分快慢
 }
 
@@ -110,7 +110,7 @@ func (t sqlTracer) logSQL(ctx context.Context, cost time.Duration, sql string, a
 	// 用 []string 而不是裸 string：项目的 logging handler 会把 []string
 	// 按行原样展开，不再给整句加引号、也不转义里面标识符的双引号。
 	// 这样日志里的 "user" 这类带引号的表名可以直接复制去 psql 跑。
-	attrs := []slog.Attr{slog.Duration("cost", cost), slog.Any("stmt", []string{formatSQL(sql, args)})}
+	attrs := []slog.Attr{slog.Duration("cost", cost), slog.Any("stmt", []string{t.statement(sql, args)})}
 	if err != nil {
 		attrs = append(attrs, slog.Any("err", err))
 	}
@@ -126,15 +126,37 @@ func (t sqlTracer) logBatch(ctx context.Context, cost time.Duration, batch *pgx.
 		return
 	}
 
-	stmts := make([]string, 0, len(batch.QueuedQueries))
-	for _, q := range batch.QueuedQueries {
-		stmts = append(stmts, formatSQL(q.SQL, q.Arguments))
+	count := len(batch.QueuedQueries)
+	stmts := make([]string, 0, min(count, maxLogStatements+1))
+	for _, q := range batch.QueuedQueries[:min(count, maxLogStatements)] {
+		stmts = append(stmts, t.statement(q.SQL, q.Arguments))
 	}
-	attrs := []slog.Attr{slog.Duration("cost", cost), slog.Int("count", len(stmts)), slog.Any("stmts", stmts)}
+	if count > maxLogStatements {
+		stmts = append(stmts, fmt.Sprintf("-- %d more statements", count-maxLogStatements))
+	}
+	attrs := []slog.Attr{slog.Duration("cost", cost), slog.Int("count", count), slog.Any("stmts", stmts)}
 	if err != nil {
 		attrs = append(attrs, slog.Any("err", err))
 	}
 	l.LogAttrs(ctx, level, "sql batch", attrs...)
+}
+
+// 一条日志的上限：一条语句的字节数，一个 Batch 的语句数。
+const (
+	maxLogSQL        = 8 << 10
+	maxLogStatements = 50
+)
+
+// statement 是写进日志的语句。参数里有玩家的数据（token、聊天内容、资产），只有明确打开 ShowSQL 才写进日志。
+func (t sqlTracer) statement(sql string, args []any) string {
+	if !t.showAll {
+		args = nil // 占位符原样保留
+	}
+	s := formatSQL(sql, args)
+	if len(s) > maxLogSQL {
+		s = strings.ToValidUTF8(s[:maxLogSQL], "") + fmt.Sprintf("... %d bytes", len(s))
+	}
+	return s
 }
 
 var placeholderRE = regexp.MustCompile(`\$[1-9][0-9]*`)

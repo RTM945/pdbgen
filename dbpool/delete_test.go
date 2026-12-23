@@ -6,7 +6,7 @@ import (
 	"testing"
 	"time"
 
-	"pdbgen/ptable"
+	"pdbgen/internal/example/ptable"
 )
 
 func getRedEnvelopeID(t *testing.T, ctx context.Context, uid int64, actId int32) int64 {
@@ -38,7 +38,7 @@ func TestDeleteByIdCommits(t *testing.T) {
 	seedRedEnvelope(t, ctx, uid, actId, 1, 0)
 	id := getRedEnvelopeID(t, ctx, uid, actId)
 
-	if err := WithTx(ctx, func(ctx context.Context) error {
+	if err := withUID(ctx, uid, func(ctx context.Context) error {
 		if !ptable.UserRedEnvelopeTable.DeleteById(ctx, id) {
 			t.Fatal("DeleteById 应该返回 true")
 		}
@@ -81,7 +81,7 @@ func TestDeleteRollbackRestores(t *testing.T) {
 
 	var obj *ptable.RedEnvelope
 	sentinel := errors.New("business failed")
-	err := WithTx(ctx, func(ctx context.Context) error {
+	err := withUID(ctx, uid, func(ctx context.Context) error {
 		obj = ptable.UserRedEnvelopeTable.GetById(ctx, id)
 		if obj == nil {
 			t.Fatal("查不到准备的数据")
@@ -117,7 +117,7 @@ func TestDeleteHidesRowInTransaction(t *testing.T) {
 	seedRedEnvelope(t, ctx, uid, actId, 1, 0)
 	id := getRedEnvelopeID(t, ctx, uid, actId)
 
-	if err := WithTx(ctx, func(ctx context.Context) error {
+	if err := withUID(ctx, uid, func(ctx context.Context) error {
 		if !ptable.UserRedEnvelopeTable.DeleteById(ctx, id) {
 			t.Fatal("DeleteById 应该返回 true")
 		}

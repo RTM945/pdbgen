@@ -83,14 +83,18 @@ type Transaction interface {
 	GetCachedRecord(table string, id int64) (Flusher, bool)
 
 	// AddCachedRecord 把记录登记进事务并返回规范记录：同一行已经有记录时返回已有的
-	// （xdb: addCachedTRecord）。
-	AddCachedRecord(obj Flusher) Flusher
+	// （xdb: addCachedTRecord）。obj 是刚查出来的行：和上次读到的不一样时，已有的记录没改过就换成新值，
+	// 改过就返回错误。
+	AddCachedRecord(obj Flusher) (Flusher, error)
 
 	// Records 按登记顺序返回事务里的记录。
 	Records() []Flusher
 
 	AfterCommit(fn func(context.Context))
 	AfterRollback(fn func(context.Context))
+
+	// Ended 报告事务是否已经结束（提交、回滚、结果不确定），结束后带着它的 ctx 不能再用。
+	Ended() bool
 }
 
 type transactionKey struct{}
@@ -100,14 +104,20 @@ func WithTransaction(ctx context.Context, txn Transaction) context.Context {
 	return context.WithValue(ctx, transactionKey{}, txn)
 }
 
+// TransactionFromCtxOptional 返回 ctx 里的事务。事务已经结束时 panic：ctx 漏到了 Procedure 外面
+// （goroutine、钩子里用了外层的 ctx），这时登记的修改、注册的钩子都不会再生效。
 func TransactionFromCtxOptional(ctx context.Context) (Transaction, bool) {
 	txn, ok := ctx.Value(transactionKey{}).(Transaction)
+	if ok && txn.Ended() {
+		panic("pdbgen: the transaction in ctx has ended; do not use the ctx of a Procedure after it returns, " +
+			"in a goroutine that outlives it, or in a hook (use the ctx passed to the hook)")
+	}
 	return txn, ok
 }
 
-// InTransaction 报告 ctx 是否带着事务。
+// InTransaction 报告 ctx 是否带着事务，包括已经结束的。
 func InTransaction(ctx context.Context) bool {
-	_, ok := TransactionFromCtxOptional(ctx)
+	_, ok := ctx.Value(transactionKey{}).(Transaction)
 	return ok
 }
 
@@ -198,11 +208,15 @@ func GetCachedRecordAs[T Flusher](ctx context.Context, table string, id int64) (
 }
 
 // GetOrAddCachedRecord 把 obj 交给当前事务，返回这一行在事务里的规范记录：
-// 同一行已经有记录时丢弃 obj、返回已有的。
+// 同一行已经有记录时丢弃 obj、返回已有的（库里的值变了见 Transaction.AddCachedRecord，出错时结束当前的 Procedure）。
 // 不在事务里时把 obj 标记为脱离事务——事务外查出来的实体改了也不会落库，误改直接 panic。
 func GetOrAddCachedRecord[T Flusher](ctx context.Context, obj T) T {
 	if txn, ok := TransactionFromCtxOptional(ctx); ok {
-		return txn.AddCachedRecord(obj).(T)
+		rec, err := txn.AddCachedRecord(obj)
+		if err != nil {
+			panic(&abort{err})
+		}
+		return rec.(T)
 	}
 	obj.Detach()
 	return obj
@@ -319,6 +333,11 @@ func PanicDetached(rec Flusher) {
 			"Read it again with GetByXxx inside dbpool.Procedure, then change it",
 		rec.TableName(), rec.Identity(),
 	))
+}
+
+// PanicDeleted 是生成代码 SetXxx 的守卫：实体标记了删除，改了也不会落库。
+func PanicDeleted(rec Flusher) {
+	panic(fmt.Sprintf("pdbgen: %s id=%d has been deleted, so changes would not be saved", rec.TableName(), rec.Identity()))
 }
 
 // PanicForeign 是生成代码 SetXxx / Delete 的守卫：这一行由一把当前事务没有持有的锁保护（见 Owned）。

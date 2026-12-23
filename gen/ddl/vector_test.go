@@ -60,7 +60,7 @@ func TestVectorColumn(t *testing.T) {
 
 // TestVectorAgainstDatabase 真实 PG 上建表后再跑无事可做，读出来的维数对得上。库里没装 pgvector 时跳过。
 func TestVectorAgainstDatabase(t *testing.T) {
-	base, err := readxml.LoadSchema("../../pdb.xml")
+	base, err := readxml.LoadSchema("../../internal/example/pdb.xml")
 	if err != nil {
 		t.Fatal(err)
 	}
