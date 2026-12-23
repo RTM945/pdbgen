@@ -240,6 +240,9 @@ func scanGMMail(s dbctx.Scanner) (*GMMail, error) {
 	if err := s.Scan(&o.id, &o.params, &o.awardList, &o.startAt, &o.endAt, &o.channel, &o.userCreatedAt, &o.condition); err != nil {
 		return nil, err
 	}
+	if o.id == 0 {
+		return nil, dbctx.ErrZeroID
+	}
 	return o, nil
 }
 

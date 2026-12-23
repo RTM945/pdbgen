@@ -202,6 +202,9 @@ func scanUser(s dbctx.Scanner) (*User, error) {
 	if err := s.Scan(&o.id, &o.name, &o.lastLoginAt, &o.createdAt, &o.token); err != nil {
 		return nil, err
 	}
+	if o.id == 0 {
+		return nil, dbctx.ErrZeroID
+	}
 	return o, nil
 }
 

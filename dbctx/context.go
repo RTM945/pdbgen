@@ -30,12 +30,16 @@ type Scanner interface {
 	Scan(dest ...any) error
 }
 
+// ErrZeroID：查到或者插入了主键是 0 的行。0 表示"还没插入的新对象"，当成正常的行会绕过身份表和锁的核对，
+// 所以结束当前的 Procedure / Query。这样的行只能是绕过自增写进去的（COPY、OVERRIDING SYSTEM VALUE、触发器），要人工改掉主键。
+var ErrZeroID = errors.New("the row has primary key 0, which is reserved for objects that are not inserted yet; change its id in the database")
+
 // RecordState 是生成代码的整条实体快照，运行时只负责保存和回传。
 type RecordState any
 
 // Flusher 是生成的实体。Transaction 收集它们，提交前把修改合并成一个 Batch 落库。
 type Flusher interface {
-	// TableName 和 Identity 给出一行的身份；Identity 为 0 表示还没 Insert。
+	// TableName 和 Identity 给出一行的身份；Identity 为 0 表示还没 Insert（数据库里不能有主键是 0 的行，见 ErrZeroID）。
 	TableName() string
 	Identity() int64
 
@@ -302,7 +306,11 @@ func QueryList[T Flusher](ctx context.Context, q Querier, query string, scan fun
 // InsertReturning 执行生成代码的 INSERT ... RETURNING <主键>，把主键写进 id。
 // SQL 出错（比如撞了唯一索引）时结束当前的 Procedure（见 abort）。
 func InsertReturning(ctx context.Context, tx SQLTx, query string, id *int64, args ...any) {
-	if err := tx.QueryRow(ctx, query, args...).Scan(id); err != nil {
+	err := tx.QueryRow(ctx, query, args...).Scan(id)
+	if err == nil && *id == 0 {
+		err = ErrZeroID
+	}
+	if err != nil {
 		fail(query, err)
 	}
 }

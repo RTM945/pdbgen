@@ -154,6 +154,9 @@ func scanUserMemory(s dbctx.Scanner) (*UserMemory, error) {
 	if err := s.Scan(&o.id, &o.uid, &o.text); err != nil {
 		return nil, err
 	}
+	if o.id == 0 {
+		return nil, dbctx.ErrZeroID
+	}
 	return o, nil
 }
 

@@ -169,6 +169,9 @@ func scan{{ .TypeName }}(s dbctx.Scanner) (*{{ .TypeName }}, error) {
 	if err := s.Scan({{ range $i, $f := .ReadFields }}{{ if $i }}, {{ end }}&o.{{ $f.Name }}{{ end }}); err != nil {
 		return nil, err
 	}
+	if o.{{ .PK.Name }} == 0 {
+		return nil, dbctx.ErrZeroID
+	}
 	return o, nil
 }
 {{ template "queries" . }}

@@ -226,6 +226,9 @@ func scanRedEnvelope(s dbctx.Scanner) (*RedEnvelope, error) {
 	if err := s.Scan(&o.id, &o.uid, &o.actId, &o.lastRefreshAt, &o.todayCount, &o.total); err != nil {
 		return nil, err
 	}
+	if o.id == 0 {
+		return nil, dbctx.ErrZeroID
+	}
 	return o, nil
 }
 

@@ -250,6 +250,9 @@ func scanMail(s dbctx.Scanner) (*Mail, error) {
 	if err := s.Scan(&o.id, &o.uid, &o.confId, &o.state, &o.receiveAt, &o.params, &o.awardList); err != nil {
 		return nil, err
 	}
+	if o.id == 0 {
+		return nil, dbctx.ErrZeroID
+	}
 	return o, nil
 }
 
