@@ -83,11 +83,11 @@ type Config struct {
 	// CommitTimeout 是等 COMMIT / ROLLBACK 结果的上限，默认 30s。COMMIT 等不到结果按 ErrCommitUnknown 处理。
 	CommitTimeout time.Duration
 
-	// ShowSQL 把每条语句（参数换成字面量）记一条 Info 日志，落点见 SetLogger。
+	// ShowSQL 把每条语句（参数换成字面量）记一条 Info 日志，落点见 SetLogger。调试用：日志里会有玩家的数据。
 	ShowSQL bool
 
 	// SlowSQL 大于 0 时，执行时间达到它的语句记一条 Warn，失败的语句记一条 Error，不需要打开 ShowSQL。
-	// 日志里有参数的字面量（同 ShowSQL）。
+	// 没打开 ShowSQL 时只记 SQL 模板（$1），不带参数。
 	SlowSQL time.Duration
 }
 

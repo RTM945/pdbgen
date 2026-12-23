@@ -247,3 +247,44 @@ func TestLogSkipsDisabledLevel(t *testing.T) {
 		t.Fatalf("失败的语句照样要记 Error，实际:\n%s", log)
 	}
 }
+
+// TestLogHidesArguments 只开 SlowSQL（线上的写法）时，慢的、失败的语句只记模板；参数里的玩家数据不进日志。
+// 打开 ShowSQL 才带参数。两种都限制长度。
+func TestLogHidesArguments(t *testing.T) {
+	var buf bytes.Buffer
+	useLogger(t, slog.New(slog.NewTextHandler(&buf, nil)))
+	const sql, secret = `UPDATE t SET token = $1`, "secret-token"
+	batch := func(n int, arg string) *pgx.Batch {
+		b := &pgx.Batch{}
+		for range n {
+			b.Queue(sql, arg)
+		}
+		return b
+	}
+	for _, showAll := range []bool{false, true} {
+		tracer := sqlTracer{showAll: showAll, slow: time.Millisecond}
+		for name, write := range map[string]func(){
+			"慢的":       func() { tracer.logSQL(t.Context(), time.Second, sql, []any{secret}, nil) },
+			"失败的":      func() { tracer.logSQL(t.Context(), 0, sql, []any{secret}, errors.New("boom")) },
+			"慢的 batch": func() { tracer.logBatch(t.Context(), time.Second, batch(2, secret), nil) },
+		} {
+			buf.Reset()
+			write()
+			if log := buf.String(); strings.Contains(log, secret) != showAll || strings.Contains(log, "token = $1;") == showAll {
+				t.Errorf("showAll=%v %s: 日志不对:\n%s", showAll, name, log)
+			}
+		}
+	}
+
+	tracer := sqlTracer{showAll: true}
+	buf.Reset()
+	tracer.logSQL(t.Context(), 0, sql, []any{strings.Repeat("长", 1<<20)}, nil)
+	if n := buf.Len(); n > maxLogSQL+200 || !strings.Contains(buf.String(), "bytes") {
+		t.Errorf("长语句应该截短，实际 %d 字节", n)
+	}
+	buf.Reset()
+	tracer.logBatch(t.Context(), 0, batch(1000, "x"), nil)
+	if log := buf.String(); strings.Count(log, "UPDATE") != maxLogStatements || !strings.Contains(log, "count=1000") || !strings.Contains(log, "950 more statements") {
+		t.Errorf("batch 应该只记前 %d 条，实际 %d 条", maxLogStatements, strings.Count(log, "UPDATE"))
+	}
+}
