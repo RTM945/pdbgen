@@ -74,9 +74,6 @@ func TestGeneratePartitionedTableRejects(t *testing.T) {
 		{"唯一索引没有分区列", partitionXML("", `
     <index variable="seq" unique="true"/>`), `pdb.xml:11: table "msg": unique index (seq) of a partitioned table`},
 		{"普通表写复合主键", strings.Replace(ok, `<partition variable="createdAt" days="30"/>`, "", 1), `primary key "uid,seq,createdAt" is not in the bean`},
-		{"参数名和列名冲突", partitionXML(`
-    <variable name="createdAtTo" type="int64"/>`, `
-    <index variable="seq"/>`), `needs "createdAtTo" as a parameter name`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if _, err := generateAll(parseSchema(t, tc.src)); err == nil || !strings.Contains(err.Error(), tc.want) {

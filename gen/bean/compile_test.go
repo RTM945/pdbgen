@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"encoding/json"
 	"os"
 	"os/exec"
@@ -42,12 +43,14 @@ func buildGenerated(t *testing.T, schema *readxml.Schema) (output string, err er
 	return string(out), err
 }
 
-// TestBatchQueryCompiles batch 查询的参数名不和索引里别的列重名，生成的代码编得过；最后一列可以是每一种标量类型。
+// TestBatchQueryCompiles batch 查询的参数名不和索引里别的列、函数体里用的函数和常量重名，生成的代码编得过；
+// 最后一列可以是每一种标量类型。
 func TestBatchQueryCompiles(t *testing.T) {
 	for _, tc := range []struct {
 		index  string // 索引的列，也是这张表的全部列（除了主键 id）
 		typ    string // 最后一列的类型，其他列是 int64
 		unique bool
+		bean   string // 不写是 Probe
 		want   string // 生成的方法
 	}{
 		{index: "uid,confId", typ: "int32", want: "ListByUidConfIds(ctx context.Context, uid int64, confIds []int32)"},
@@ -60,8 +63,18 @@ func TestBatchQueryCompiles(t *testing.T) {
 		{index: "items,list,args", typ: "float32", want: "ListByItemsListArgss(ctx context.Context, items int64, list int64, argss []float32)"},
 		{index: "context,string,int64", typ: "float64", want: "ListByContextStringInt64s(ctx context.Context, context int64, string int64, int64s []float64)"},
 		{index: "len", typ: "int64", want: "ListByLens(ctx context.Context, lens []int64)"},
+
+		// 加 s 之后正好是 scanProbes、selectColumnsProbes、dirtyProbesXs：函数体要用它们
+		{index: "scanProbe", typ: "int64", bean: "Probes", want: "ListByScanProbes(ctx context.Context, scanProbess []int64)"},
+		{index: "uid,scanProbe", typ: "int64", unique: true, bean: "Probes", want: "ListByUidScanProbes(ctx context.Context, uid int64, scanProbess []int64)"},
+		{index: "scanProbess,scanProbe", typ: "int64", bean: "Probes", want: "ListByScanProbessScanProbes(ctx context.Context, scanProbess int64, scanProbesss []int64)"},
+		{index: "selectColumnsProbe", typ: "string", unique: true, bean: "Probes", want: "ListBySelectColumnsProbes(ctx context.Context, selectColumnsProbess []string)"},
+		{index: "selectColumnsProbess,selectColumnsProbe", typ: "int64", bean: "Probes", want: "ListBySelectColumnsProbessSelectColumnsProbes(ctx context.Context, selectColumnsProbess int64, selectColumnsProbesss []int64)"},
+		{index: "xs,dirtyProbesX", typ: "int64", bean: "Probes", want: "ListByXsDirtyProbesXs(ctx context.Context, xs int64, dirtyProbesXss []int64)"},
+		{index: "len,nil,x", typ: "int64", want: "ListByLenNilXs(ctx context.Context, lens int64, nils int64, xs []int64)"},
+		{index: "scanProbe", typ: "int64", bean: "Claims", want: "ListByScanProbes(ctx context.Context, scanProbes []int64)"}, // 不重名时不变
 	} {
-		t.Run(tc.index+" "+tc.typ, func(t *testing.T) {
+		t.Run(tc.bean+" "+tc.index+" "+tc.typ, func(t *testing.T) {
 			t.Parallel()
 			cols := readxml.SplitTrimSpace(tc.index)
 			var vars []readxml.Variable
@@ -74,7 +87,7 @@ func TestBatchQueryCompiles(t *testing.T) {
 					vars = append(vars, readxml.Variable{Name: name, Type: typ})
 				}
 			}
-			schema := probeSchema(vars, readxml.Index{Variable: tc.index, Unique: tc.unique, Batch: true})
+			schema := withBean(probeSchema(vars, readxml.Index{Variable: tc.index, Unique: tc.unique, Batch: true}), cmp.Or(tc.bean, "Probe"))
 			mustContain(t, generate(t, schema), tc.want)
 			if out, err := buildGenerated(t, schema); err != nil {
 				t.Errorf("编不过: %v\n%s", err, out)
@@ -83,18 +96,32 @@ func TestBatchQueryCompiles(t *testing.T) {
 	}
 }
 
-// TestBatchRejectsBuiltinNames 前面的列名盖住批量查询里用的 len / nil：写文件之前就报错，说清楚哪张表、哪个索引、哪一列、
-// 怎么改。不写 batch 时这样的列名没有问题。
-func TestBatchRejectsBuiltinNames(t *testing.T) {
-	for _, name := range []string{"len", "nil"} {
-		vars := []readxml.Variable{{Name: name, Type: "int64"}, {Name: "tag", Type: "int64"}}
-		_, err := generateAll(probeSchema(vars, readxml.Index{Variable: name + ",tag", Batch: true}))
-		if err == nil {
-			t.Fatalf("%s: 应该报错", name)
+// TestQueryParamsCompile 普通查询、Select 链、分区表的查询，列名本身就是函数体里用的名字时也编得过。
+func TestQueryParamsCompile(t *testing.T) {
+	for _, name := range []string{"scanProbe", "selectColumnsProbe", "selectTableProbe", "dirtyProbeX", "len", "nil"} {
+		schema := probeSchema([]readxml.Variable{{Name: name, Type: "int64"}, {Name: "x", Type: "int32"}}, readxml.Index{Variable: name + ",x"}, readxml.Index{Variable: name})
+		if out, err := buildGenerated(t, schema); err != nil {
+			t.Errorf("列 %s 编不过: %v\n%s", name, err, out)
 		}
-		mustContain(t, err.Error(), `table "probe"`, "index ("+name+",tag)", `rename column "`+name+`" or remove batch`)
-		if out, err := buildGenerated(t, probeSchema(vars, readxml.Index{Variable: name + ",tag"})); err != nil {
-			t.Errorf("%s: 没写 batch 应该编得过: %v\n%s", name, err, out)
+	}
+	src := partitionXML(`
+    <variable name="createdAtTo" type="int64"/>
+    <variable name="scanMsg" type="int64"/>`, `
+    <index variable="createdAtTo,scanMsg"/>`)
+	schema := parseSchema(t, src)
+	mustContain(t, generate(t, schema), "ListByCreatedAtToScanMsg(ctx context.Context, createdAtTo int64, scanMsgs int64, createdAtFrom, createdAtTos int64)")
+	if out, err := buildGenerated(t, schema); err != nil {
+		t.Errorf("分区表编不过: %v\n%s", err, out)
+	}
+}
+
+// TestListByPKCompiles 按主键查、删的参数名同样不盖住函数体里用的名字。
+func TestListByPKCompiles(t *testing.T) {
+	for _, pk := range []string{"scanProbe", "selectColumnsProbe", "nil", "true", "false"} {
+		schema := withBean(probeSchema([]readxml.Variable{{Name: "uid", Type: "int64"}}), "Probes")
+		schema.Beans[0].Variables[0].Name, schema.Tables[0].PrimaryKey.Variable = pk, pk
+		if out, err := buildGenerated(t, schema); err != nil {
+			t.Errorf("主键 %s 编不过: %v\n%s", pk, err, out)
 		}
 	}
 }
