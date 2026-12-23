@@ -220,3 +220,60 @@ func BenchmarkFormatSQL(b *testing.B) {
 		_ = formatSQL(q, args)
 	}
 }
+
+// BenchmarkRows 一次 Procedure 处理很多行（连库）：读、按主键重复读、改、插入、改了再回滚。
+func BenchmarkRows(b *testing.B) {
+	if err := reopenQuiet(b); err != nil {
+		b.Skipf("连不上库: %v", err)
+	}
+	uid := time.Now().UnixNano()
+	insert := func(ctx context.Context, n int) {
+		for i := range n {
+			m := ptable.NewMail()
+			m.SetUid(uid)
+			m.SetConfId(int32(n))
+			m.SetState(int32(i))
+			ptable.UserMailTable.Insert(ctx, m)
+		}
+	}
+	b.Cleanup(func() {
+		if _, err := active.Load().pool.Exec(context.Background(), `DELETE FROM public.user_mail WHERE uid = $1`, uid); err != nil {
+			b.Error(err)
+		}
+	})
+	if err := WithTx(b.Context(), func(ctx context.Context) error { insert(ctx, 100); insert(ctx, 1000); return nil }); err != nil {
+		b.Fatal(err)
+	}
+	errStop := errors.New("stop")
+	change := func(ctx context.Context) {
+		for _, m := range ptable.UserMailTable.ListByUidConfId(ctx, uid, 100) {
+			m.SetState(m.State() + 1)
+		}
+	}
+	for _, bc := range []struct {
+		name string
+		want error
+		fn   func(ctx context.Context)
+	}{
+		{"读100行", nil, func(ctx context.Context) { ptable.UserMailTable.ListByUidConfId(ctx, uid, 100) }},
+		{"读1000行", nil, func(ctx context.Context) { ptable.UserMailTable.ListByUidConfId(ctx, uid, 1000) }},
+		{"同一行读100次", nil, func(ctx context.Context) {
+			id := ptable.UserMailTable.SelectByUid(ctx, uid).OrderByConfId().First().Id()
+			for range 100 {
+				ptable.UserMailTable.GetById(ctx, id)
+			}
+		}},
+		{"改100行", nil, change},
+		{"改100行再回滚", errStop, change},
+		{"插入10行再回滚", errStop, func(ctx context.Context) { insert(ctx, 10) }},
+	} {
+		b.Run(bc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				if err := withUID(b.Context(), uid, func(ctx context.Context) error { bc.fn(ctx); return bc.want }); !errors.Is(err, bc.want) {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
