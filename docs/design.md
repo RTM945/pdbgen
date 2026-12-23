@@ -23,7 +23,7 @@ pdbgen 是面向游戏服务端的 PostgreSQL 数据访问框架：`pdb.xml` 定
 | 部分 | 选择 | 理由 |
 |---|---|---|
 | 驱动 | pgx v5（pgxpool） | 原生协议，有 Batch（一次往返发多条语句，flush 靠它）、能感知 ctx 的取消和期限、`*pgconn.PgError` 带 SQLSTATE。`database/sql` 没有 Batch，还多一层抽象。 |
-| 连接 | 前面是 PgBouncer 的事务池，`QueryExecModeExec` | 服务进程多，PostgreSQL 的连接数有限。事务池下同一个客户端的两个事务可能落在不同的服务端连接上，缓存的 prepared statement 用不了，所以每条语句走 extended protocol、不缓存。`SET LOCAL` 和事务级咨询锁都随事务结束，经过事务池也安全；连接级的 `SET` 和会话锁不能用。 |
+| 连接 | 默认直连，兼容 pgBouncer 的事务池：`QueryExecModeExec` | pgxpool 已经是长连接复用，连接数不够时才需要在前面加 pgBouncer（[pgbouncer.md](pgbouncer.md)），代码不用改。事务池下同一个客户端的两个事务可能落在不同的服务端连接上，缓存的 prepared statement 用不了，所以每条语句走 extended protocol、不缓存。`SET LOCAL` 和事务级咨询锁都随事务结束，经过事务池也安全；连接级的 `SET` 和会话锁不能用。 |
 | 串行 | 请求开头拿 uid 的事务级咨询锁 | 玩家的请求天然按 uid 串行。`SELECT ... FOR UPDATE` 要先知道锁哪些行，行还不存在时锁不住（两个请求同时插入）；咨询锁不依赖行在不在。try 版本把"玩家忙"变成立即返回的信号，不占着连接排队；GM / RPC 用阻塞版，等待受 `lock_timeout` 限制。 |
 | 锁的归属 | 表上声明 `lock` 列，登记时核对（2.8） | 把"改哪个玩家的行就持有哪个玩家的锁"变成约束。乐观锁（version 列）也能发现丢更新，但只在真的并发撞上时报，还要给每张表加列；登记时核对不改表结构，单线程的测试就能抓到。 |
 | 写入 | 脏位 + 提交前合并成一个 Batch，只 UPDATE 改过的列 | 一个请求改的行少、表都是窄表：一次往返写完，UPDATE 不带没改的列，也就不会覆盖别的请求改的列。不要 ORM 的关联和懒加载。 |
@@ -400,6 +400,10 @@ ptable.ChatMessageTable.SelectByUidNpcId(ctx, uid, npcId).CreatedAtBetween(from,
 - **Procedure 与 Transaction 的职责划分与命名**：[design-procedure-transaction.md](design-procedure-transaction.md)（提案，Phase 1-5 已实施）。实施时并入本文正文，并在变更记录里留痕。
 
 ## 7. 变更记录
+
+### 2026-12-22 文档改成默认直连
+
+- 只改文档：第 1 节的连接方式改成默认直连、兼容 pgBouncer 的事务池；README 的本地环境换成 PG 18 直连，原来的 pgBouncer 命令和 SQL 挪到 [pgbouncer.md](pgbouncer.md)。
 
 ### 2026-12-22 支持向量列
 

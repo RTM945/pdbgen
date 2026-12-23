@@ -61,7 +61,7 @@ err = logDB.WithTx(ctx, func(ctx context.Context) error {
 
 ```xml
 <?xml version="1.0" encoding="UTF-8"?>
-<pdb url="postgres://app:app@127.0.0.1:6432/gamedb?sslmode=disable"
+<pdb url="postgres://app:app@127.0.0.1:5432/gamedb?sslmode=disable"
      genOutput="./ptable" schema="public"
      poolMaxConns="100" statementTimeoutMs="5000" lockTimeoutMs="1000" transactionTimeoutMs="5000"
      showSQL="true" slowSQLMs="200" appName="lobby-svc">
@@ -127,18 +127,18 @@ go tool bean -schema app/test/pdb.xml
 go tool ddl -schema app/test/pdb.xml > ddl.sql
 ```
 
-## 本地 PostgreSQL + PgBouncer
+## 本地 PostgreSQL
+
+直连，不经过 pgBouncer。镜像带 pgvector，不用向量列的话普通的 `postgres:18` 也行。
 
 ```bash
-docker pull postgres:14.24-alpine3.23
-docker pull edoburu/pgbouncer
-docker run --name my-postgres -e POSTGRES_PASSWORD=mysecretpassword -d postgres:14.24-alpine3.23
+docker run --name my-postgres -p 127.0.0.1:5432:5432 -e POSTGRES_PASSWORD=mysecretpassword -d pgvector/pgvector:0.8.7-pg18-trixie
 docker exec my-postgres psql -U postgres -c "CREATE USER app WITH PASSWORD 'app';"
 docker exec my-postgres psql -U postgres -c "CREATE DATABASE gamedb OWNER app;"
 # dbpool.Query 没有事务，SET LOCAL 管不到它，服务端的语句超时用角色级设置
 docker exec my-postgres psql -U postgres -c "ALTER ROLE app SET statement_timeout = '5s';"
-docker network create pgnet
-docker network connect pgnet my-postgres
+# 向量列要的扩展，只有超级用户能装；没装时向量的集成测试会跳过
+docker exec my-postgres psql -U postgres -d gamedb -c "CREATE EXTENSION IF NOT EXISTS vector;"
 ```
 
 用 app 登录建表，表的所有者是 app，应用就不会报权限问题：
@@ -147,34 +147,7 @@ docker network connect pgnet my-postgres
 docker exec -it my-postgres psql -U app -d gamedb
 ```
 
-让第三方 SQL 工具也能经过 PgBouncer 登录。读 `pg_shadow` 需要超级用户，所以用 postgres 登录 gamedb 执行：
-
-```sql
-CREATE SCHEMA IF NOT EXISTS pgbouncer;
-CREATE OR REPLACE FUNCTION pgbouncer.get_auth(p_usename text)
-RETURNS TABLE(usename name, passwd text) AS $$
-  SELECT usename, passwd FROM pg_catalog.pg_shadow WHERE usename = p_usename;
-$$ LANGUAGE sql SECURITY DEFINER;
-
-GRANT USAGE ON SCHEMA pgbouncer TO app;
-GRANT EXECUTE ON FUNCTION pgbouncer.get_auth(text) TO app;
-```
-
-```bash
-docker run -d \
-  --name my-pgbouncer \
-  --network pgnet \
-  -p 6432:6432 \
-  -e DATABASE_URL="postgres://app:app@my-postgres:5432/gamedb" \
-  -e LISTEN_PORT=6432 \
-  -e AUTH_TYPE=scram-sha-256 \
-  -e AUTH_USER=app \
-  -e AUTH_QUERY="SELECT * FROM pgbouncer.get_auth(\$1)" \
-  -e POOL_MODE=transaction \
-  -e DEFAULT_POOL_SIZE=20 \
-  -e MAX_CLIENT_CONN=100 \
-  edoburu/pgbouncer:latest
-```
+要经过 pgBouncer 时，怎么起、第三方 SQL 工具登录要的 SQL、框架这边要注意什么，见 [docs/pgbouncer.md](docs/pgbouncer.md)。
 
 `go test ./...` 连上面这套库跑集成测试，连不上时跳过；`PDBGEN_REQUIRE_DB=1 go test ./...` 连不上直接失败。
 
