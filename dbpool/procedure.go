@@ -222,11 +222,12 @@ func (d *DB) commit(ctx context.Context, tx pgx.Tx) error {
 // notCommitted 报告 COMMIT 的错误 err 是不是说明事务确定没有提交，这时按回滚处理：
 //   - 事务之前已经出错（比如业务自己执行的 SQL 失败了却没有返回错误），PostgreSQL 把 COMMIT 当成了 ROLLBACK；
 //   - COMMIT 时 PostgreSQL 报 ERROR（延迟约束、延迟触发器、串行化失败）。FATAL 不算：连接是在哪一步断的不知道。
+//     08007 / 40003 也不算：这两个 SQLSTATE 的意思就是"结果未知"；
 //     SeverityUnlocalized 只有 PostgreSQL 自己会填，中间的代理（pgBouncer）报的错不会当成确定的结果；
 //   - 连接早就断了，COMMIT 没有发出去。
 func notCommitted(err error) bool {
 	if pgErr, ok := errors.AsType[*pgconn.PgError](err); ok {
-		return pgErr.SeverityUnlocalized == "ERROR"
+		return pgErr.SeverityUnlocalized == "ERROR" && pgErr.Code != "08007" && pgErr.Code != "40003"
 	}
 	return errors.Is(err, pgx.ErrTxCommitRollback) || pgconn.SafeToRetry(err)
 }
