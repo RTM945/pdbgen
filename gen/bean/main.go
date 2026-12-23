@@ -454,9 +454,13 @@ func buildTableGen(schema *readxml.Schema, table readxml.Table) (tableGen, error
 		}
 		gen.QueryMethods = append(gen.QueryMethods, gen.newQuery(indexFields, conds, index.Unique, index.Method))
 		if index.Batch {
-			if conds != nil || gen.Partition != nil {
+			i := slices.IndexFunc(vars[:max(len(vars)-1, 0)], func(name string) bool { return name == "len" || name == "nil" })
+			switch {
+			case conds != nil || gen.Partition != nil:
 				fail(index.Line, "index (%s): batch=\"true\" is not supported on a partial index (where) or a partitioned table", key)
-			} else {
+			case i >= 0: // 参数名会盖住批量查询里用的内置名字
+				fail(index.Line, "index (%s): batch=\"true\" cannot be used because the generated query needs the Go name %q; rename column %q or remove batch", key, vars[i], vars[i])
+			default:
 				gen.QueryMethods = append(gen.QueryMethods, gen.newBatchQuery(indexFields))
 			}
 		}
@@ -512,13 +516,18 @@ func (gen *tableGen) newQuery(fields []field, conds []readxml.Condition, unique 
 }
 
 // newBatchQuery 生成最后一列给一组值的查询，名字是最后一列加 s：ListByUidConfIds(ctx, uid, confIds)。
+// 参数名和前面的列重了就接着加 s：索引 (tags, tag) 是 ListByTagsTags(ctx, tags, tagss)。
 func (gen *tableGen) newBatchQuery(fields []field) queryMethod {
 	fields = slices.Clone(fields)
 	last := &fields[len(fields)-1]
 	q := gen.newQuery(fields, nil, false, "")
 	eq := fmt.Sprintf("%s = $%d", last.Column, len(fields))
 	q.Where = strings.TrimSuffix(q.Where, eq) + fmt.Sprintf("%s = ANY($%d)", last.Column, len(fields))
-	last.Name, last.MethodName, last.GoType = last.Name+"s", last.MethodName+"s", "[]"+last.GoType
+	name := last.Name + "s"
+	for slices.ContainsFunc(fields, func(f field) bool { return f.Name == name }) {
+		name += "s"
+	}
+	last.Name, last.MethodName, last.GoType = name, last.MethodName+"s", "[]"+last.GoType
 	named := gen.newQuery(fields, nil, false, "")
 	q.Suffix, q.Func, q.Params, q.Args, q.BatchArg = named.Suffix, named.Func, named.Params, named.Args, last.Name
 	return q
