@@ -415,21 +415,61 @@ func (t redEnvelope) GetAll(ctx context.Context) []*RedEnvelope {
 	return dbctx.QueryList(ctx, dbctx.ReaderFromCtx(ctx, DBName), selectAllRedEnvelope, scanRedEnvelope)
 }
 
-// Insert 插入一个 NewRedEnvelope() 创建的新对象，主键由数据库生成并回填。
-func (t redEnvelope) Insert(ctx context.Context, o *RedEnvelope) {
-	if o.loaded {
-		panic("pdbgen: user_red_envelope: Insert only accepts a new object from NewRedEnvelope() that has not been inserted yet")
-	}
-	tx := dbctx.SQLTxFromCtx(ctx, DBName)
-	dbctx.GetOrAddCachedRecord(ctx, o) // 主键还是 0：只登记快照，回滚时恢复成插入前的样子
-	const query = "INSERT INTO \"public\".\"user_red_envelope\" (\"uid\", \"act_id\", \"last_refresh_at\", \"today_count\", \"total\") VALUES ($1, $2, $3, $4, $5) RETURNING \"id\""
-	dbctx.InsertReturning(ctx, tx, query, &o.id,
+const insertRedEnvelope = "INSERT INTO \"public\".\"user_red_envelope\" (\"uid\", \"act_id\", \"last_refresh_at\", \"today_count\", \"total\") VALUES ($1, $2, $3, $4, $5) RETURNING \"id\""
+
+// insertArgsRedEnvelope 是 insertRedEnvelope 的参数。
+func insertArgsRedEnvelope(o *RedEnvelope) []any {
+	return []any{
 		o.uid,
 		o.actId,
 		o.lastRefreshAt,
 		o.todayCount,
 		o.total,
-	)
+	}
+}
+
+// Insert 插入一个 NewRedEnvelope() 创建的新对象，主键由数据库生成并回填。一次插几行用 InsertAll。
+func (t redEnvelope) Insert(ctx context.Context, o *RedEnvelope) {
+	if o.self != o {
+		dbctx.PanicCopied(o)
+	}
+	if o.loaded {
+		panic("pdbgen: user_red_envelope: Insert only accepts a new object from NewRedEnvelope() that has not been inserted yet")
+	}
+	args := insertArgsRedEnvelope(o)
+	tx := dbctx.SQLTxFromCtx(ctx, DBName)
+	dbctx.GetOrAddCachedRecord(ctx, o) // 主键还是 0：只登记快照，回滚时恢复成插入前的样子
+	dbctx.InsertReturning(ctx, tx, insertRedEnvelope, &o.id, args...)
 	o.loaded, o.dirty = true, 0
 	dbctx.GetOrAddCachedRecord(ctx, o) // 主键回填后进身份表
+}
+
+// InsertAll 和按顺序逐个 Insert 一样，主键都回填，但只花一次往返；objs 为空时不访问数据库。
+// 有 nil、插入过的、重复的、按值拷贝的对象时 panic，一行都不插。有一行失败整个事务就失败。
+func (t redEnvelope) InsertAll(ctx context.Context, objs []*RedEnvelope) {
+	tx := dbctx.SQLTxFromCtx(ctx, DBName)
+	rows := make([][]any, len(objs))
+	seen := make(map[*RedEnvelope]bool, len(objs))
+	for i, o := range objs {
+		switch {
+		case o == nil:
+			dbctx.PanicNotNew("user_red_envelope", i, "is nil")
+		case o.self != o:
+			dbctx.PanicCopied(o)
+		case o.loaded:
+			dbctx.PanicNotNew("user_red_envelope", i, "has already been inserted")
+		case seen[o]:
+			dbctx.PanicNotNew("user_red_envelope", i, "is listed twice")
+		}
+		seen[o] = true
+		rows[i] = insertArgsRedEnvelope(o)
+	}
+	for _, o := range objs {
+		dbctx.GetOrAddCachedRecord(ctx, o) // 同 Insert：先登记插入前的快照
+	}
+	for i, id := range dbctx.InsertAllReturning(ctx, tx, insertRedEnvelope, rows) {
+		o := objs[i]
+		o.id, o.loaded, o.dirty = id, true, 0
+		dbctx.GetOrAddCachedRecord(ctx, o) // 主键回填后进身份表
+	}
 }

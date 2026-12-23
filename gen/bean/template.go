@@ -209,26 +209,66 @@ func (t {{ .ReceiverName }}) GetAll(ctx context.Context) []*{{ .TypeName }} {
 	return dbctx.QueryList(ctx, dbctx.ReaderFromCtx(ctx, DBName), selectAll{{ .TypeName }}, scan{{ .TypeName }})
 }
 
-// Insert 插入一个 New{{ .TypeName }}() 创建的新对象，主键由数据库生成并回填。
-func (t {{ .ReceiverName }}) Insert(ctx context.Context, o *{{ .TypeName }}) {
-	if o.loaded {
-		panic("pdbgen: {{ .TableName }}: Insert only accepts a new object from New{{ .TypeName }}() that has not been inserted yet")
-	}
+const insert{{ .TypeName }} = "INSERT INTO {{ .SQLTable }} ({{ .InsertColumns }}) VALUES ({{ .InsertValues }}) RETURNING {{ .PK.Column }}"
+
+// insertArgs{{ .TypeName }} 是 insert{{ .TypeName }} 的参数。
+func insertArgs{{ .TypeName }}(o *{{ .TypeName }}) []any {
 {{- range .UpdateFields }}{{ if .Dims }}
 	if o.{{ .Name }} == "" {
 		panic("pdbgen: {{ $.TableName }}: call Set{{ .MethodName }} before Insert; a vector column has no default value")
 	}
 {{- end }}{{ end }}
-	tx := dbctx.SQLTxFromCtx(ctx, DBName)
-	dbctx.GetOrAddCachedRecord(ctx, o) // 主键还是 0：只登记快照，回滚时恢复成插入前的样子
-	const query = "INSERT INTO {{ .SQLTable }} ({{ .InsertColumns }}) VALUES ({{ .InsertValues }}) RETURNING {{ .PK.Column }}"
-	dbctx.InsertReturning(ctx, tx, query, &o.{{ .PK.Name }},
+	return []any{
 {{- range .UpdateFields }}
 		o.{{ .Name }},
 {{- end }}
-	)
+	}
+}
+
+// Insert 插入一个 New{{ .TypeName }}() 创建的新对象，主键由数据库生成并回填。一次插几行用 InsertAll。
+func (t {{ .ReceiverName }}) Insert(ctx context.Context, o *{{ .TypeName }}) {
+	if o.self != o {
+		dbctx.PanicCopied(o)
+	}
+	if o.loaded {
+		panic("pdbgen: {{ .TableName }}: Insert only accepts a new object from New{{ .TypeName }}() that has not been inserted yet")
+	}
+	args := insertArgs{{ .TypeName }}(o)
+	tx := dbctx.SQLTxFromCtx(ctx, DBName)
+	dbctx.GetOrAddCachedRecord(ctx, o) // 主键还是 0：只登记快照，回滚时恢复成插入前的样子
+	dbctx.InsertReturning(ctx, tx, insert{{ .TypeName }}, &o.{{ .PK.Name }}, args...)
 	o.loaded, o.dirty = true, 0
 	dbctx.GetOrAddCachedRecord(ctx, o) // 主键回填后进身份表
+}
+
+// InsertAll 和按顺序逐个 Insert 一样，主键都回填，但只花一次往返；objs 为空时不访问数据库。
+// 有 nil、插入过的、重复的、按值拷贝的对象时 panic，一行都不插。有一行失败整个事务就失败。
+func (t {{ .ReceiverName }}) InsertAll(ctx context.Context, objs []*{{ .TypeName }}) {
+	tx := dbctx.SQLTxFromCtx(ctx, DBName)
+	rows := make([][]any, len(objs))
+	seen := make(map[*{{ .TypeName }}]bool, len(objs))
+	for i, o := range objs {
+		switch {
+		case o == nil:
+			dbctx.PanicNotNew("{{ .TableName }}", i, "is nil")
+		case o.self != o:
+			dbctx.PanicCopied(o)
+		case o.loaded:
+			dbctx.PanicNotNew("{{ .TableName }}", i, "has already been inserted")
+		case seen[o]:
+			dbctx.PanicNotNew("{{ .TableName }}", i, "is listed twice")
+		}
+		seen[o] = true
+		rows[i] = insertArgs{{ .TypeName }}(o)
+	}
+	for _, o := range objs {
+		dbctx.GetOrAddCachedRecord(ctx, o) // 同 Insert：先登记插入前的快照
+	}
+	for i, id := range dbctx.InsertAllReturning(ctx, tx, insert{{ .TypeName }}, rows) {
+		o := objs[i]
+		o.{{ .PK.Name }}, o.loaded, o.dirty = id, true, 0
+		dbctx.GetOrAddCachedRecord(ctx, o) // 主键回填后进身份表
+	}
 }
 `
 

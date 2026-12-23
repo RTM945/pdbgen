@@ -315,6 +315,39 @@ func InsertReturning(ctx context.Context, tx SQLTx, query string, id *int64, arg
 	}
 }
 
+// InsertAllReturning 在一次往返里逐行执行 query（INSERT ... RETURNING 主键），返回每一行的主键，顺序和 rows 一样。
+// 有一行失败整个事务就失败。rows 是空的时候不访问数据库。
+func InsertAllReturning(ctx context.Context, tx SQLTx, query string, rows [][]any) []int64 {
+	if len(rows) == 0 {
+		return nil
+	}
+	batch := &pgx.Batch{}
+	for _, args := range rows {
+		batch.Queue(query, args...)
+	}
+	br := tx.SendBatch(ctx, batch)
+	ids := make([]int64, len(rows))
+	for i := range ids {
+		err := br.QueryRow().Scan(&ids[i])
+		if err == nil && ids[i] == 0 {
+			err = ErrZeroID
+		}
+		if err != nil {
+			_ = br.Close()
+			fail(query, fmt.Errorf("row %d of %d: %w", i+1, len(rows), err))
+		}
+	}
+	if err := br.Close(); err != nil {
+		fail(query, err)
+	}
+	return ids
+}
+
+// PanicNotNew 报告 InsertAll 的第 i 个对象（从 0 数）不能插入。
+func PanicNotNew(table string, i int, reason string) {
+	panic(fmt.Sprintf("pdbgen: %s: InsertAll: object %d %s; nothing was inserted", table, i, reason))
+}
+
 // CheckPredicate 是事务里条件查询的守卫：table 表有记录在 columns 这些列上改了、还没落库时 panic。
 // 修改要到提交前才统一落库，SELECT 按库里的旧值过滤，结果会多出或漏掉这些行——
 // 所以同一事务里，用作查询条件的列必须先查后改。按主键查不受影响（主键不能改）。

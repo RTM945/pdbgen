@@ -185,7 +185,18 @@ func rttScenes() []rttScene {
 			}
 		}})
 	}
-	return scenes
+	for _, n := range []int{1, 10, 20, 100, 1000} {
+		scenes = append(scenes, rttScene{fmt.Sprintf("InsertAll插入%d行", n), 3, tryLock, errUndo, func(ctx context.Context, uid int64, _ []int64) {
+			ptable.UserMailTable.InsertAll(ctx, newMails(uid, n))
+		}})
+	}
+	return append(scenes, rttScene{"批量插入后再改", 4, tryLock, nil, func(ctx context.Context, uid int64, _ []int64) {
+		mails := newMails(uid, 10)
+		ptable.UserMailTable.InsertAll(ctx, mails)
+		for _, m := range mails {
+			m.Delete()
+		}
+	}})
 }
 
 // seedMails 插 50 封邮件，返回主键。

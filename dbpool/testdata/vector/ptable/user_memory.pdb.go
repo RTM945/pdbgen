@@ -298,22 +298,62 @@ func (t userMemory) GetAll(ctx context.Context) []*UserMemory {
 	return dbctx.QueryList(ctx, dbctx.ReaderFromCtx(ctx, DBName), selectAllUserMemory, scanUserMemory)
 }
 
-// Insert 插入一个 NewUserMemory() 创建的新对象，主键由数据库生成并回填。
-func (t userMemory) Insert(ctx context.Context, o *UserMemory) {
-	if o.loaded {
-		panic("pdbgen: user_memory: Insert only accepts a new object from NewUserMemory() that has not been inserted yet")
-	}
+const insertUserMemory = "INSERT INTO \"pdbgen_vector_test\".\"user_memory\" (\"uid\", \"text\", \"embedding\") VALUES ($1, $2, $3) RETURNING \"id\""
+
+// insertArgsUserMemory 是 insertUserMemory 的参数。
+func insertArgsUserMemory(o *UserMemory) []any {
 	if o.embedding == "" {
 		panic("pdbgen: user_memory: call SetEmbedding before Insert; a vector column has no default value")
 	}
-	tx := dbctx.SQLTxFromCtx(ctx, DBName)
-	dbctx.GetOrAddCachedRecord(ctx, o) // 主键还是 0：只登记快照，回滚时恢复成插入前的样子
-	const query = "INSERT INTO \"pdbgen_vector_test\".\"user_memory\" (\"uid\", \"text\", \"embedding\") VALUES ($1, $2, $3) RETURNING \"id\""
-	dbctx.InsertReturning(ctx, tx, query, &o.id,
+	return []any{
 		o.uid,
 		o.text,
 		o.embedding,
-	)
+	}
+}
+
+// Insert 插入一个 NewUserMemory() 创建的新对象，主键由数据库生成并回填。一次插几行用 InsertAll。
+func (t userMemory) Insert(ctx context.Context, o *UserMemory) {
+	if o.self != o {
+		dbctx.PanicCopied(o)
+	}
+	if o.loaded {
+		panic("pdbgen: user_memory: Insert only accepts a new object from NewUserMemory() that has not been inserted yet")
+	}
+	args := insertArgsUserMemory(o)
+	tx := dbctx.SQLTxFromCtx(ctx, DBName)
+	dbctx.GetOrAddCachedRecord(ctx, o) // 主键还是 0：只登记快照，回滚时恢复成插入前的样子
+	dbctx.InsertReturning(ctx, tx, insertUserMemory, &o.id, args...)
 	o.loaded, o.dirty = true, 0
 	dbctx.GetOrAddCachedRecord(ctx, o) // 主键回填后进身份表
+}
+
+// InsertAll 和按顺序逐个 Insert 一样，主键都回填，但只花一次往返；objs 为空时不访问数据库。
+// 有 nil、插入过的、重复的、按值拷贝的对象时 panic，一行都不插。有一行失败整个事务就失败。
+func (t userMemory) InsertAll(ctx context.Context, objs []*UserMemory) {
+	tx := dbctx.SQLTxFromCtx(ctx, DBName)
+	rows := make([][]any, len(objs))
+	seen := make(map[*UserMemory]bool, len(objs))
+	for i, o := range objs {
+		switch {
+		case o == nil:
+			dbctx.PanicNotNew("user_memory", i, "is nil")
+		case o.self != o:
+			dbctx.PanicCopied(o)
+		case o.loaded:
+			dbctx.PanicNotNew("user_memory", i, "has already been inserted")
+		case seen[o]:
+			dbctx.PanicNotNew("user_memory", i, "is listed twice")
+		}
+		seen[o] = true
+		rows[i] = insertArgsUserMemory(o)
+	}
+	for _, o := range objs {
+		dbctx.GetOrAddCachedRecord(ctx, o) // 同 Insert：先登记插入前的快照
+	}
+	for i, id := range dbctx.InsertAllReturning(ctx, tx, insertUserMemory, rows) {
+		o := objs[i]
+		o.id, o.loaded, o.dirty = id, true, 0
+		dbctx.GetOrAddCachedRecord(ctx, o) // 主键回填后进身份表
+	}
 }

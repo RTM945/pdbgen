@@ -310,20 +310,60 @@ func (t user) GetAll(ctx context.Context) []*User {
 	return dbctx.QueryList(ctx, dbctx.ReaderFromCtx(ctx, DBName), selectAllUser, scanUser)
 }
 
-// Insert 插入一个 NewUser() 创建的新对象，主键由数据库生成并回填。
-func (t user) Insert(ctx context.Context, o *User) {
-	if o.loaded {
-		panic("pdbgen: user: Insert only accepts a new object from NewUser() that has not been inserted yet")
-	}
-	tx := dbctx.SQLTxFromCtx(ctx, DBName)
-	dbctx.GetOrAddCachedRecord(ctx, o) // 主键还是 0：只登记快照，回滚时恢复成插入前的样子
-	const query = "INSERT INTO \"public\".\"user\" (\"name\", \"last_login_at\", \"created_at\", \"token\") VALUES ($1, $2, $3, $4) RETURNING \"id\""
-	dbctx.InsertReturning(ctx, tx, query, &o.id,
+const insertUser = "INSERT INTO \"public\".\"user\" (\"name\", \"last_login_at\", \"created_at\", \"token\") VALUES ($1, $2, $3, $4) RETURNING \"id\""
+
+// insertArgsUser 是 insertUser 的参数。
+func insertArgsUser(o *User) []any {
+	return []any{
 		o.name,
 		o.lastLoginAt,
 		o.createdAt,
 		o.token,
-	)
+	}
+}
+
+// Insert 插入一个 NewUser() 创建的新对象，主键由数据库生成并回填。一次插几行用 InsertAll。
+func (t user) Insert(ctx context.Context, o *User) {
+	if o.self != o {
+		dbctx.PanicCopied(o)
+	}
+	if o.loaded {
+		panic("pdbgen: user: Insert only accepts a new object from NewUser() that has not been inserted yet")
+	}
+	args := insertArgsUser(o)
+	tx := dbctx.SQLTxFromCtx(ctx, DBName)
+	dbctx.GetOrAddCachedRecord(ctx, o) // 主键还是 0：只登记快照，回滚时恢复成插入前的样子
+	dbctx.InsertReturning(ctx, tx, insertUser, &o.id, args...)
 	o.loaded, o.dirty = true, 0
 	dbctx.GetOrAddCachedRecord(ctx, o) // 主键回填后进身份表
+}
+
+// InsertAll 和按顺序逐个 Insert 一样，主键都回填，但只花一次往返；objs 为空时不访问数据库。
+// 有 nil、插入过的、重复的、按值拷贝的对象时 panic，一行都不插。有一行失败整个事务就失败。
+func (t user) InsertAll(ctx context.Context, objs []*User) {
+	tx := dbctx.SQLTxFromCtx(ctx, DBName)
+	rows := make([][]any, len(objs))
+	seen := make(map[*User]bool, len(objs))
+	for i, o := range objs {
+		switch {
+		case o == nil:
+			dbctx.PanicNotNew("user", i, "is nil")
+		case o.self != o:
+			dbctx.PanicCopied(o)
+		case o.loaded:
+			dbctx.PanicNotNew("user", i, "has already been inserted")
+		case seen[o]:
+			dbctx.PanicNotNew("user", i, "is listed twice")
+		}
+		seen[o] = true
+		rows[i] = insertArgsUser(o)
+	}
+	for _, o := range objs {
+		dbctx.GetOrAddCachedRecord(ctx, o) // 同 Insert：先登记插入前的快照
+	}
+	for i, id := range dbctx.InsertAllReturning(ctx, tx, insertUser, rows) {
+		o := objs[i]
+		o.id, o.loaded, o.dirty = id, true, 0
+		dbctx.GetOrAddCachedRecord(ctx, o) // 主键回填后进身份表
+	}
 }
