@@ -348,6 +348,14 @@ func PanicDeleted(rec Flusher) {
 	panic(fmt.Sprintf("pdbgen: %s id=%d has been deleted, so changes would not be saved", rec.TableName(), rec.Identity()))
 }
 
+// PanicCopied 是生成代码 SetXxx / Delete 的守卫：对象是按值拷贝出来的。事务只认原来那个指针，改副本不会落库。
+func PanicCopied(rec Flusher) {
+	panic(fmt.Sprintf(
+		"pdbgen: %s id=%d: this object is a copy (or was not created by NewXxx), so changes would not be saved. Use the pointer that the query or NewXxx returned",
+		rec.TableName(), rec.Identity(),
+	))
+}
+
 // PanicForeign 是生成代码 SetXxx / Delete 的守卫：这一行由一把当前事务没有持有的锁保护（见 Owned）。
 func PanicForeign(rec Owned) {
 	col, key := rec.LockKey()

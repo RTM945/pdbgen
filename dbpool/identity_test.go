@@ -139,3 +139,34 @@ func TestInsertedRowTakesQueriedValue(t *testing.T) {
 		t.Errorf("应该恢复成插入前的样子，实际 id=%d act_id=%d total=%d", v.Id(), v.ActId(), v.Total())
 	}
 }
+
+// TestCopiedEntityCannotBeModified 按值拷贝出来的副本改了不会落库，所以改、删都 panic；原来的对象不受影响，
+// 换成新值（refresh）、回滚恢复之后仍然是它自己。
+func TestCopiedEntityCannotBeModified(t *testing.T) {
+	uid := time.Now().UnixNano()
+	id := insertEnvelope(t, uid)
+	table := ptable.UserRedEnvelopeTable
+	var v *ptable.RedEnvelope
+	if err := withUID(t.Context(), uid, func(ctx context.Context) error {
+		e := *table.GetById(ctx, id)
+		mustPanic(t, "this object is a copy", func() { e.SetTotal(12) })
+		mustPanic(t, "this object is a copy", func() { e.Delete() })
+
+		fresh := ptable.NewRedEnvelope()
+		fresh.SetUid(uid)
+		other := *fresh
+		mustPanic(t, "this object is a copy", func() { other.SetActId(2) })
+
+		v = table.GetById(ctx, id)
+		execOutside(t, `UPDATE public.user_red_envelope SET total = 3 WHERE id = $1`, id)
+		table.GetByUidActId(ctx, uid, 1)
+		v.SetTotal(v.Total() + 1)
+		return errRollback
+	}); !errors.Is(err, errRollback) {
+		t.Fatal(err)
+	}
+	mustPanic(t, "is not in a transaction", func() { v.SetTotal(1) }) // 恢复之后不会被当成副本
+	if v.Total() != 3 {
+		t.Errorf("应该恢复成最后读到的 3，实际 %d", v.Total())
+	}
+}

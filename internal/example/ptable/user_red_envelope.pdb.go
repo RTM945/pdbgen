@@ -20,11 +20,12 @@ type RedEnvelope struct {
 	todayCount    int32
 	total         int32
 
-	loaded   bool   // 对应数据库里的一行：查出来的，或者 Insert 过的
-	deleted  bool   // 标记了删除，提交前 flush 成 DELETE：SetXxx 会 panic
-	detached bool   // 脱离了事务：SetXxx / Delete 会 panic
-	foreign  bool   // 当前事务没有持有保护这一行的锁（uid 的值）：SetXxx / Delete 会 panic
-	dirty    uint64 // 改过、还没落库的列，第 i 位对应 updateColumnsRedEnvelope[i]
+	self     *RedEnvelope // 指向自己，按值拷贝出来的副本对不上：SetXxx / Delete 会 panic
+	loaded   bool         // 对应数据库里的一行：查出来的，或者 Insert 过的
+	deleted  bool         // 标记了删除，提交前 flush 成 DELETE：SetXxx 会 panic
+	detached bool         // 脱离了事务：SetXxx / Delete 会 panic
+	foreign  bool         // 当前事务没有持有保护这一行的锁（uid 的值）：SetXxx / Delete 会 panic
+	dirty    uint64       // 改过、还没落库的列，第 i 位对应 updateColumnsRedEnvelope[i]
 }
 
 // RedEnvelope 的每一行由 key 等于 uid 的 bigint 咨询锁保护（pdb.xml 的 lock），修改要持有它。
@@ -49,7 +50,9 @@ var updateColumnsRedEnvelope = []string{
 const selectColumnsRedEnvelope = "\"id\", \"uid\", \"act_id\", \"last_refresh_at\", \"today_count\", \"total\""
 
 func NewRedEnvelope() *RedEnvelope {
-	return &RedEnvelope{}
+	o := &RedEnvelope{}
+	o.self = o
+	return o
 }
 
 func (o *RedEnvelope) Id() int64 {
@@ -61,6 +64,9 @@ func (o *RedEnvelope) Uid() int64 {
 }
 
 func (o *RedEnvelope) SetUid(v int64) {
+	if o.self != o {
+		dbctx.PanicCopied(o)
+	}
 	if o.deleted {
 		dbctx.PanicDeleted(o)
 	}
@@ -81,6 +87,9 @@ func (o *RedEnvelope) ActId() int32 {
 }
 
 func (o *RedEnvelope) SetActId(v int32) {
+	if o.self != o {
+		dbctx.PanicCopied(o)
+	}
 	if o.deleted {
 		dbctx.PanicDeleted(o)
 	}
@@ -101,6 +110,9 @@ func (o *RedEnvelope) LastRefreshAt() int64 {
 }
 
 func (o *RedEnvelope) SetLastRefreshAt(v int64) {
+	if o.self != o {
+		dbctx.PanicCopied(o)
+	}
 	if o.deleted {
 		dbctx.PanicDeleted(o)
 	}
@@ -121,6 +133,9 @@ func (o *RedEnvelope) TodayCount() int32 {
 }
 
 func (o *RedEnvelope) SetTodayCount(v int32) {
+	if o.self != o {
+		dbctx.PanicCopied(o)
+	}
 	if o.deleted {
 		dbctx.PanicDeleted(o)
 	}
@@ -141,6 +156,9 @@ func (o *RedEnvelope) Total() int32 {
 }
 
 func (o *RedEnvelope) SetTotal(v int32) {
+	if o.self != o {
+		dbctx.PanicCopied(o)
+	}
 	if o.deleted {
 		dbctx.PanicDeleted(o)
 	}
@@ -158,6 +176,9 @@ func (o *RedEnvelope) SetTotal(v int32) {
 
 // Delete 标记删除，提交前 flush 成 DELETE；同一事务里之后的查询都看不到这一行。
 func (o *RedEnvelope) Delete() {
+	if o.self != o {
+		dbctx.PanicCopied(o)
+	}
 	if o.detached {
 		dbctx.PanicDetached(o)
 	}
@@ -177,9 +198,16 @@ func (o *RedEnvelope) Identity() int64 { return o.id }
 
 func (o *RedEnvelope) IsDeleted() bool { return o.deleted }
 
-func (o *RedEnvelope) SnapshotState() dbctx.RecordState { return *o }
+func (o *RedEnvelope) SnapshotState() dbctx.RecordState {
+	s := *o
+	s.self = nil // 同一行的两个对象，快照要能直接比较
+	return s
+}
 
-func (o *RedEnvelope) RestoreState(s dbctx.RecordState) { *o = s.(RedEnvelope) }
+func (o *RedEnvelope) RestoreState(s dbctx.RecordState) {
+	*o = s.(RedEnvelope)
+	o.self = o
+}
 
 func (o *RedEnvelope) Detach() {
 	if o.loaded {
@@ -229,6 +257,7 @@ func scanRedEnvelope(s dbctx.Scanner) (*RedEnvelope, error) {
 	if o.id == 0 {
 		return nil, dbctx.ErrZeroID
 	}
+	o.self = o
 	return o, nil
 }
 

@@ -29,6 +29,7 @@ type {{ .TypeName }} struct {
 	{{ .Name }} {{ .GoType }}
 {{- end }}
 
+	self     *{{ .TypeName }} // 指向自己，按值拷贝出来的副本对不上：SetXxx / Delete 会 panic
 	loaded   bool   // 对应数据库里的一行：查出来的，或者 Insert 过的
 	deleted  bool   // 标记了删除，提交前 flush 成 DELETE：SetXxx 会 panic
 	detached bool   // 脱离了事务：SetXxx / Delete 会 panic
@@ -58,7 +59,9 @@ var updateColumns{{ .TypeName }} = []string{
 const selectColumns{{ .TypeName }} = "{{ .SelectColumns }}"
 
 func New{{ .TypeName }}() *{{ .TypeName }} {
-	return &{{ .TypeName }}{}
+	o := &{{ .TypeName }}{}
+	o.self = o
+	return o
 }
 
 func (o *{{ .TypeName }}) {{ .PK.MethodName }}() int64 {
@@ -76,6 +79,9 @@ func (o *{{ $.TypeName }}) {{ .MethodName }}() {{ .GoType }} {
 
 func (o *{{ $.TypeName }}) Set{{ .MethodName }}(v {{ .GoType }}) {
 {{- end }}
+	if o.self != o {
+		dbctx.PanicCopied(o)
+	}
 	if o.deleted {
 		dbctx.PanicDeleted(o)
 	}
@@ -99,6 +105,9 @@ func (o *{{ $.TypeName }}) Set{{ .MethodName }}(v {{ .GoType }}) {
 {{ end }}
 // Delete 标记删除，提交前 flush 成 DELETE；同一事务里之后的查询都看不到这一行。
 func (o *{{ .TypeName }}) Delete() {
+	if o.self != o {
+		dbctx.PanicCopied(o)
+	}
 	if o.detached {
 		dbctx.PanicDetached(o)
 	}
@@ -120,9 +129,16 @@ func (o *{{ .TypeName }}) Identity() int64 { return o.{{ .PK.Name }} }
 
 func (o *{{ .TypeName }}) IsDeleted() bool { return o.deleted }
 
-func (o *{{ .TypeName }}) SnapshotState() dbctx.RecordState { return *o }
+func (o *{{ .TypeName }}) SnapshotState() dbctx.RecordState {
+	s := *o
+	s.self = nil // 同一行的两个对象，快照要能直接比较
+	return s
+}
 
-func (o *{{ .TypeName }}) RestoreState(s dbctx.RecordState) { *o = s.({{ .TypeName }}) }
+func (o *{{ .TypeName }}) RestoreState(s dbctx.RecordState) {
+	*o = s.({{ .TypeName }})
+	o.self = o
+}
 
 func (o *{{ .TypeName }}) Detach() {
 	if o.loaded {
@@ -172,6 +188,7 @@ func scan{{ .TypeName }}(s dbctx.Scanner) (*{{ .TypeName }}, error) {
 	if o.{{ .PK.Name }} == 0 {
 		return nil, dbctx.ErrZeroID
 	}
+	o.self = o
 	return o, nil
 }
 {{ template "queries" . }}

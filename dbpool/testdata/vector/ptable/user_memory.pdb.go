@@ -18,10 +18,11 @@ type UserMemory struct {
 	text      string
 	embedding dbctx.Vector
 
-	loaded   bool   // 对应数据库里的一行：查出来的，或者 Insert 过的
-	deleted  bool   // 标记了删除，提交前 flush 成 DELETE：SetXxx 会 panic
-	detached bool   // 脱离了事务：SetXxx / Delete 会 panic
-	dirty    uint64 // 改过、还没落库的列，第 i 位对应 updateColumnsUserMemory[i]
+	self     *UserMemory // 指向自己，按值拷贝出来的副本对不上：SetXxx / Delete 会 panic
+	loaded   bool        // 对应数据库里的一行：查出来的，或者 Insert 过的
+	deleted  bool        // 标记了删除，提交前 flush 成 DELETE：SetXxx 会 panic
+	detached bool        // 脱离了事务：SetXxx / Delete 会 panic
+	dirty    uint64      // 改过、还没落库的列，第 i 位对应 updateColumnsUserMemory[i]
 }
 
 const (
@@ -39,7 +40,9 @@ var updateColumnsUserMemory = []string{
 const selectColumnsUserMemory = "\"id\", \"uid\", \"text\""
 
 func NewUserMemory() *UserMemory {
-	return &UserMemory{}
+	o := &UserMemory{}
+	o.self = o
+	return o
 }
 
 func (o *UserMemory) Id() int64 {
@@ -51,6 +54,9 @@ func (o *UserMemory) Uid() int64 {
 }
 
 func (o *UserMemory) SetUid(v int64) {
+	if o.self != o {
+		dbctx.PanicCopied(o)
+	}
 	if o.deleted {
 		dbctx.PanicDeleted(o)
 	}
@@ -68,6 +74,9 @@ func (o *UserMemory) Text() string {
 }
 
 func (o *UserMemory) SetText(v string) {
+	if o.self != o {
+		dbctx.PanicCopied(o)
+	}
 	if o.deleted {
 		dbctx.PanicDeleted(o)
 	}
@@ -83,6 +92,9 @@ func (o *UserMemory) SetText(v string) {
 // SetEmbedding 的 v 必须是 3 维，存的是它的副本。这一列只写不读：没有 getter，查询也不读它，
 // 比较（最近邻）写在手写的 SQL 里，参数用 dbctx.NewVector。
 func (o *UserMemory) SetEmbedding(v []float32) {
+	if o.self != o {
+		dbctx.PanicCopied(o)
+	}
 	if o.deleted {
 		dbctx.PanicDeleted(o)
 	}
@@ -97,6 +109,9 @@ func (o *UserMemory) SetEmbedding(v []float32) {
 
 // Delete 标记删除，提交前 flush 成 DELETE；同一事务里之后的查询都看不到这一行。
 func (o *UserMemory) Delete() {
+	if o.self != o {
+		dbctx.PanicCopied(o)
+	}
 	if o.detached {
 		dbctx.PanicDetached(o)
 	}
@@ -113,9 +128,16 @@ func (o *UserMemory) Identity() int64 { return o.id }
 
 func (o *UserMemory) IsDeleted() bool { return o.deleted }
 
-func (o *UserMemory) SnapshotState() dbctx.RecordState { return *o }
+func (o *UserMemory) SnapshotState() dbctx.RecordState {
+	s := *o
+	s.self = nil // 同一行的两个对象，快照要能直接比较
+	return s
+}
 
-func (o *UserMemory) RestoreState(s dbctx.RecordState) { *o = s.(UserMemory) }
+func (o *UserMemory) RestoreState(s dbctx.RecordState) {
+	*o = s.(UserMemory)
+	o.self = o
+}
 
 func (o *UserMemory) Detach() {
 	if o.loaded {
@@ -157,6 +179,7 @@ func scanUserMemory(s dbctx.Scanner) (*UserMemory, error) {
 	if o.id == 0 {
 		return nil, dbctx.ErrZeroID
 	}
+	o.self = o
 	return o, nil
 }
 

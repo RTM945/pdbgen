@@ -22,10 +22,11 @@ type GMMail struct {
 	userCreatedAt int64
 	condition     string
 
-	loaded   bool   // 对应数据库里的一行：查出来的，或者 Insert 过的
-	deleted  bool   // 标记了删除，提交前 flush 成 DELETE：SetXxx 会 panic
-	detached bool   // 脱离了事务：SetXxx / Delete 会 panic
-	dirty    uint64 // 改过、还没落库的列，第 i 位对应 updateColumnsGMMail[i]
+	self     *GMMail // 指向自己，按值拷贝出来的副本对不上：SetXxx / Delete 会 panic
+	loaded   bool    // 对应数据库里的一行：查出来的，或者 Insert 过的
+	deleted  bool    // 标记了删除，提交前 flush 成 DELETE：SetXxx 会 panic
+	detached bool    // 脱离了事务：SetXxx / Delete 会 panic
+	dirty    uint64  // 改过、还没落库的列，第 i 位对应 updateColumnsGMMail[i]
 }
 
 const (
@@ -51,7 +52,9 @@ var updateColumnsGMMail = []string{
 const selectColumnsGMMail = "\"id\", \"params\", \"award_list\", \"start_at\", \"end_at\", \"channel\", \"user_created_at\", \"condition\""
 
 func NewGMMail() *GMMail {
-	return &GMMail{}
+	o := &GMMail{}
+	o.self = o
+	return o
 }
 
 func (o *GMMail) Id() int64 {
@@ -63,6 +66,9 @@ func (o *GMMail) Params() string {
 }
 
 func (o *GMMail) SetParams(v string) {
+	if o.self != o {
+		dbctx.PanicCopied(o)
+	}
 	if o.deleted {
 		dbctx.PanicDeleted(o)
 	}
@@ -80,6 +86,9 @@ func (o *GMMail) AwardList() string {
 }
 
 func (o *GMMail) SetAwardList(v string) {
+	if o.self != o {
+		dbctx.PanicCopied(o)
+	}
 	if o.deleted {
 		dbctx.PanicDeleted(o)
 	}
@@ -97,6 +106,9 @@ func (o *GMMail) StartAt() int64 {
 }
 
 func (o *GMMail) SetStartAt(v int64) {
+	if o.self != o {
+		dbctx.PanicCopied(o)
+	}
 	if o.deleted {
 		dbctx.PanicDeleted(o)
 	}
@@ -114,6 +126,9 @@ func (o *GMMail) EndAt() int64 {
 }
 
 func (o *GMMail) SetEndAt(v int64) {
+	if o.self != o {
+		dbctx.PanicCopied(o)
+	}
 	if o.deleted {
 		dbctx.PanicDeleted(o)
 	}
@@ -131,6 +146,9 @@ func (o *GMMail) Channel() string {
 }
 
 func (o *GMMail) SetChannel(v string) {
+	if o.self != o {
+		dbctx.PanicCopied(o)
+	}
 	if o.deleted {
 		dbctx.PanicDeleted(o)
 	}
@@ -148,6 +166,9 @@ func (o *GMMail) UserCreatedAt() int64 {
 }
 
 func (o *GMMail) SetUserCreatedAt(v int64) {
+	if o.self != o {
+		dbctx.PanicCopied(o)
+	}
 	if o.deleted {
 		dbctx.PanicDeleted(o)
 	}
@@ -165,6 +186,9 @@ func (o *GMMail) Condition() string {
 }
 
 func (o *GMMail) SetCondition(v string) {
+	if o.self != o {
+		dbctx.PanicCopied(o)
+	}
 	if o.deleted {
 		dbctx.PanicDeleted(o)
 	}
@@ -179,6 +203,9 @@ func (o *GMMail) SetCondition(v string) {
 
 // Delete 标记删除，提交前 flush 成 DELETE；同一事务里之后的查询都看不到这一行。
 func (o *GMMail) Delete() {
+	if o.self != o {
+		dbctx.PanicCopied(o)
+	}
 	if o.detached {
 		dbctx.PanicDetached(o)
 	}
@@ -195,9 +222,16 @@ func (o *GMMail) Identity() int64 { return o.id }
 
 func (o *GMMail) IsDeleted() bool { return o.deleted }
 
-func (o *GMMail) SnapshotState() dbctx.RecordState { return *o }
+func (o *GMMail) SnapshotState() dbctx.RecordState {
+	s := *o
+	s.self = nil // 同一行的两个对象，快照要能直接比较
+	return s
+}
 
-func (o *GMMail) RestoreState(s dbctx.RecordState) { *o = s.(GMMail) }
+func (o *GMMail) RestoreState(s dbctx.RecordState) {
+	*o = s.(GMMail)
+	o.self = o
+}
 
 func (o *GMMail) Detach() {
 	if o.loaded {
@@ -243,6 +277,7 @@ func scanGMMail(s dbctx.Scanner) (*GMMail, error) {
 	if o.id == 0 {
 		return nil, dbctx.ErrZeroID
 	}
+	o.self = o
 	return o, nil
 }
 

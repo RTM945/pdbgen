@@ -241,7 +241,7 @@ func quoteIdent(s string) string {
 
 // reservedNames 是生成代码自己用的名字：实体的内部字段，查询方法的接收者、参数和局部变量。
 var reservedNames = map[string]bool{
-	"loaded": true, "deleted": true, "detached": true, "foreign": true, "dirty": true,
+	"self": true, "loaded": true, "deleted": true, "detached": true, "foreign": true, "dirty": true,
 	"t": true, "o": true, "q": true, "ctx": true, "query": true,
 }
 

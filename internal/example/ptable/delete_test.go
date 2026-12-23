@@ -10,7 +10,9 @@ import (
 // 不依赖 PostgreSQL。
 
 func loadedRedEnvelope() *RedEnvelope {
-	return &RedEnvelope{id: 7, uid: 100, actId: 1, lastRefreshAt: 123, todayCount: 2, total: 3, loaded: true}
+	v := &RedEnvelope{id: 7, uid: 100, actId: 1, lastRefreshAt: 123, todayCount: 2, total: 3, loaded: true}
+	v.self = v
+	return v
 }
 
 // mustPanic 跑 fn，断言它 panic 且信息包含 want。
@@ -124,6 +126,7 @@ func TestInsertRejectsLoadedRecord(t *testing.T) {
 // 而且检查排在值有没有变之前（没持锁时连"写回同样的值"也不行）。
 func TestMailForeignIsReadOnly(t *testing.T) {
 	m := &Mail{id: 9, uid: 100, state: 1, loaded: true}
+	m.self = m
 	if col, key := m.LockKey(); col != "uid" || key != 100 {
 		t.Fatalf("LockKey 应该是 uid=100，实际 %s=%d", col, key)
 	}

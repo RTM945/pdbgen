@@ -21,6 +21,7 @@ type Mail struct {
 	params    string
 	awardList string
 
+	self     *Mail  // 指向自己，按值拷贝出来的副本对不上：SetXxx / Delete 会 panic
 	loaded   bool   // 对应数据库里的一行：查出来的，或者 Insert 过的
 	deleted  bool   // 标记了删除，提交前 flush 成 DELETE：SetXxx 会 panic
 	detached bool   // 脱离了事务：SetXxx / Delete 会 panic
@@ -52,7 +53,9 @@ var updateColumnsMail = []string{
 const selectColumnsMail = "\"id\", \"uid\", \"conf_id\", \"state\", \"receive_at\", \"params\", \"award_list\""
 
 func NewMail() *Mail {
-	return &Mail{}
+	o := &Mail{}
+	o.self = o
+	return o
 }
 
 func (o *Mail) Id() int64 {
@@ -64,6 +67,9 @@ func (o *Mail) Uid() int64 {
 }
 
 func (o *Mail) SetUid(v int64) {
+	if o.self != o {
+		dbctx.PanicCopied(o)
+	}
 	if o.deleted {
 		dbctx.PanicDeleted(o)
 	}
@@ -84,6 +90,9 @@ func (o *Mail) ConfId() int32 {
 }
 
 func (o *Mail) SetConfId(v int32) {
+	if o.self != o {
+		dbctx.PanicCopied(o)
+	}
 	if o.deleted {
 		dbctx.PanicDeleted(o)
 	}
@@ -104,6 +113,9 @@ func (o *Mail) State() int32 {
 }
 
 func (o *Mail) SetState(v int32) {
+	if o.self != o {
+		dbctx.PanicCopied(o)
+	}
 	if o.deleted {
 		dbctx.PanicDeleted(o)
 	}
@@ -124,6 +136,9 @@ func (o *Mail) ReceiveAt() int64 {
 }
 
 func (o *Mail) SetReceiveAt(v int64) {
+	if o.self != o {
+		dbctx.PanicCopied(o)
+	}
 	if o.deleted {
 		dbctx.PanicDeleted(o)
 	}
@@ -144,6 +159,9 @@ func (o *Mail) Params() string {
 }
 
 func (o *Mail) SetParams(v string) {
+	if o.self != o {
+		dbctx.PanicCopied(o)
+	}
 	if o.deleted {
 		dbctx.PanicDeleted(o)
 	}
@@ -164,6 +182,9 @@ func (o *Mail) AwardList() string {
 }
 
 func (o *Mail) SetAwardList(v string) {
+	if o.self != o {
+		dbctx.PanicCopied(o)
+	}
 	if o.deleted {
 		dbctx.PanicDeleted(o)
 	}
@@ -181,6 +202,9 @@ func (o *Mail) SetAwardList(v string) {
 
 // Delete 标记删除，提交前 flush 成 DELETE；同一事务里之后的查询都看不到这一行。
 func (o *Mail) Delete() {
+	if o.self != o {
+		dbctx.PanicCopied(o)
+	}
 	if o.detached {
 		dbctx.PanicDetached(o)
 	}
@@ -200,9 +224,16 @@ func (o *Mail) Identity() int64 { return o.id }
 
 func (o *Mail) IsDeleted() bool { return o.deleted }
 
-func (o *Mail) SnapshotState() dbctx.RecordState { return *o }
+func (o *Mail) SnapshotState() dbctx.RecordState {
+	s := *o
+	s.self = nil // 同一行的两个对象，快照要能直接比较
+	return s
+}
 
-func (o *Mail) RestoreState(s dbctx.RecordState) { *o = s.(Mail) }
+func (o *Mail) RestoreState(s dbctx.RecordState) {
+	*o = s.(Mail)
+	o.self = o
+}
 
 func (o *Mail) Detach() {
 	if o.loaded {
@@ -253,6 +284,7 @@ func scanMail(s dbctx.Scanner) (*Mail, error) {
 	if o.id == 0 {
 		return nil, dbctx.ErrZeroID
 	}
+	o.self = o
 	return o, nil
 }
 
