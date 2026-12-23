@@ -26,6 +26,9 @@ func diffTables(want, got map[string]*DBTable) string {
 		if !reflect.DeepEqual(w.Columns, g.Columns) {
 			return fmt.Sprintf("表 %s 的列 want=%v got=%v", name, w.Columns, g.Columns)
 		}
+		if normalizePartitionKey(w.Partition) != normalizePartitionKey(g.Partition) {
+			return fmt.Sprintf("表 %s 的分区键 want=%q got=%q", name, w.Partition, g.Partition)
+		}
 		if !reflect.DeepEqual(w.PrimaryKey, g.PrimaryKey) {
 			return fmt.Sprintf("表 %s 的主键 want=%v got=%v", name, w.PrimaryKey, g.PrimaryKey)
 		}

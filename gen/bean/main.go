@@ -109,14 +109,15 @@ type field struct {
 
 // queryMethod 是按主键或索引生成的一组查询方法。
 type queryMethod struct {
-	Suffix       string // 方法名去掉 Get / List：普通索引是 By<列名>，部分索引是 method
-	Func         string // 内部查询函数名：普通索引 query<列名>，部分索引 queryWhere<method>
-	Params       string // uid int64, actId int32；没有 variable 的部分索引为空
-	Args         string // uid, actId
-	Where        string
-	Columns      string // 条件里可更新列的 dirty 位，给 CheckPredicate；只有主键时为空
-	IsList       bool
-	IsPrimaryKey bool
+	Suffix        string // 方法名去掉 Get / List：普通索引是 By<列名>，部分索引是 method
+	Func          string // 内部查询函数名：普通索引 query<列名>，部分索引 queryWhere<method>
+	Params        string // uid int64, actId int32；没有 variable 的部分索引为空
+	Args          string // uid, actId
+	Where         string
+	Columns       string // 条件里可更新列的 dirty 位，给 CheckPredicate；只有主键时为空
+	PartitionArgs string // 分区表：分区列的范围，给 CheckPartitionRange；普通表为空
+	IsList        bool
+	IsPrimaryKey  bool
 }
 
 // selectEntry 是 Select 链的一个入口：索引前面几列等值（Select 没有等值列，SelectByUid 是 uid），
@@ -132,6 +133,13 @@ type selectEntry struct {
 	Columns string // 等值列的 dirty 位，给 CheckPredicate；没有时为 0
 	Doc     string // 注释里的等值条件：WHERE uid = $1；没有时为空
 	Next    []selectColumn
+
+	PartitionArgs string // 等值列里有分区列时，给 CheckPartitionRange；没有时由 Between 检查
+
+	// Between：分区表的入口没有给分区列等值，下一步只有 <分区列>Between，Next 里的方法在它返回的 StepType 上。
+	// 其他入口 StepType 就是 Type。
+	Between  bool
+	StepType string
 }
 
 // selectColumn 是入口的一个下一列：Where<列> / And<列> 给它加范围条件，OrderBy<列> 按它排序。
@@ -141,6 +149,7 @@ type selectColumn struct {
 	Bit       string // dirty 位，给 CheckPredicate；主键是 0
 	WhereType string // Where<列> 返回的类型，只有 And<列> 和 OrderBy<列>
 	AndType   string // And<列> 返回的类型，只有 OrderBy<列>
+	OrderOnly bool   // 分区列自己：范围已经在 Between 里给了，只有 OrderBy<列>
 }
 
 type tableGen struct {
@@ -155,7 +164,16 @@ type tableGen struct {
 	Fields       []field
 	UpdateFields []field // 除主键外的列，与 dirty 位一一对应
 	PK           field
-	Lock         *field // pdb.xml 的 lock 列：行的修改要持有 key 等于它的 bigint 咨询锁；nil 表示不检查
+	PKColumns    []string // 主键的各列，已加引号
+	Lock         *field   // pdb.xml 的 lock 列：行的修改要持有 key 等于它的 bigint 咨询锁；nil 表示不检查
+
+	// 分区的只追加表（appendTemplate）才有。这时 PK 是零值，UpdateFields 是全部列
+	Partition      *field // 分区列；nil 是普通表
+	PartitionSQL   string // 注释里的分区列名：created_at
+	SQLSchema      string // 已加引号、已转义：\"public\"
+	PartitionDays  int
+	PartitionStart string // pdb.xml 里的 start，没写时为空
+	PartitionUnix  int64  // PartitionStart 的 unix 秒
 
 	SelectColumns string
 	InsertColumns string
@@ -165,7 +183,18 @@ type tableGen struct {
 	SelectEntries []*selectEntry
 }
 
-var tpl = template.Must(template.New("table").Parse(sourceTemplate))
+var (
+	tpl       = tableTemplate("table", sourceTemplate)
+	appendTpl = tableTemplate("append", appendTemplate) // 分区的只追加表
+)
+
+// tableTemplate 解析一张表的模板，带上两种表共用的查询方法和 Select 链。
+func tableTemplate(name, source string) *template.Template {
+	t := template.Must(template.New(name).Parse(source))
+	template.Must(t.New("queries").Parse(queriesTemplate))
+	template.Must(t.New("selects").Parse(selectsTemplate))
+	return t
+}
 
 // dbNameFile 放包里的 DBName。表名不能是 pdb（见 checkTables），不会和表的文件重名。
 const dbNameFile = "pdb.pdb.go"
@@ -185,8 +214,12 @@ func generateTable(schema *readxml.Schema, table readxml.Table) ([]byte, error) 
 	if err != nil {
 		return nil, err
 	}
+	source := tpl
+	if gen.Partition != nil {
+		source = appendTpl
+	}
 	var buf bytes.Buffer
-	if err := tpl.Execute(&buf, gen); err != nil {
+	if err := source.Execute(&buf, gen); err != nil {
 		return nil, err
 	}
 	formatted, err := format.Source(buf.Bytes())
@@ -298,6 +331,7 @@ func buildTableGen(schema *readxml.Schema, table readxml.Table) (tableGen, error
 		DBCtx:     dbctxImport,
 		TableName: table.Name,
 		SQLTable:  quoteIdent(schema.Schema) + "." + quoteIdent(table.Name),
+		SQLSchema: quoteIdent(schema.Schema),
 	}
 	bean, err := readxml.FindBean(schema, table.Bean)
 	if err != nil {
@@ -331,7 +365,7 @@ func buildTableGen(schema *readxml.Schema, table readxml.Table) (tableGen, error
 			MethodName:   readxml.PascalCase(v.Name),
 			Column:       quoteIdent(readxml.SnakeCase(v.Name)),
 			GoType:       v.Type,
-			IsPrimaryKey: v.Name == pk.Variable,
+			IsPrimaryKey: table.Partition == nil && v.Name == pk.Variable,
 		}
 		fields[v.Name] = f
 		gen.Fields = append(gen.Fields, f)
@@ -342,8 +376,30 @@ func buildTableGen(schema *readxml.Schema, table readxml.Table) (tableGen, error
 		}
 	}
 
-	// 身份表、Insert 回填、GetById 的缓存都按 int64 自增主键实现，其他主键一律拒绝。
+	pkFields := []field{gen.PK}
+	if table.Partition != nil {
+		if problems := readxml.CheckPartition(bean, table); len(problems) > 0 {
+			for _, p := range problems {
+				fail(p.Line, "%s", p.Message)
+			}
+			return result(gen)
+		}
+		f := fields[table.Partition.Variable]
+		gen.Partition, gen.PartitionSQL = &f, readxml.SnakeCase(f.Name)
+		start, _ := table.Partition.StartTime() // 写错的 CheckPartition 报过了
+		gen.PartitionDays, gen.PartitionStart, gen.PartitionUnix = table.Partition.Days, table.Partition.Start, start.Unix()
+		pkFields = nil
+		for _, name := range pk.Variables() {
+			pkFields = append(pkFields, fields[name])
+		}
+	}
+	for _, f := range pkFields {
+		gen.PKColumns = append(gen.PKColumns, f.Column)
+	}
+
+	// 普通表的身份表、Insert 回填、GetById 的缓存都按 int64 自增主键实现，其他主键一律拒绝。
 	switch {
+	case gen.Partition != nil:
 	case gen.PK.Name == "":
 		fail(pk.Line, "primary key %q is not in the bean", pk.Variable)
 		return result(gen)
@@ -351,6 +407,7 @@ func buildTableGen(schema *readxml.Schema, table readxml.Table) (tableGen, error
 		fail(pk.Line, "primary key %q must be int64 with autoIncrement=\"true\"", pk.Variable)
 	}
 	switch {
+	case gen.Partition != nil: // 没有脏位，列数不限
 	case len(gen.UpdateFields) == 0:
 		fail(bean.Line, "the table needs at least one column besides the primary key")
 	case len(gen.UpdateFields) > 64:
@@ -385,10 +442,11 @@ func buildTableGen(schema *readxml.Schema, table readxml.Table) (tableGen, error
 	// 查询方法：主键固定生成 GetById；unique 索引生成 GetByXxx，非 unique 索引生成 ListByXxx；
 	// 部分索引（有 where）按 method 命名：Get<method> / List<method>。事务里、dbpool.Query 里都能调（dbctx.ReaderFromCtx）。
 	// 同一组列加同样的条件只能有一个查询。
-	pkQuery := gen.newQuery([]field{gen.PK}, nil, true, "")
-	pkQuery.IsPrimaryKey = true
+	pkQuery := gen.newQuery(pkFields, nil, true, "")
+	pkQuery.IsPrimaryKey = gen.Partition == nil // 分区表没有身份，不查身份表
 	gen.QueryMethods = append(gen.QueryMethods, pkQuery)
-	seen := map[string]bool{pk.Variable: true}
+	pkKey := strings.Join(pk.Variables(), ",")
+	seen := map[string]bool{pkKey: true}
 	names := map[string]bool{pkQuery.Suffix: true}
 	funcs := map[string]bool{pkQuery.Func: true}
 	// Select 链按主键和普通索引的前缀生成（selectEntry）。部分索引不生成：它的常量条件要逐字写进 SQL，
@@ -399,7 +457,7 @@ func buildTableGen(schema *readxml.Schema, table readxml.Table) (tableGen, error
 			fail(line, "index (%s): %s", key, err)
 		}
 	}
-	addSelect(pk.Line, pk.Variable, []field{gen.PK})
+	addSelect(pk.Line, pkKey, pkFields)
 	for _, index := range table.Indexes {
 		vars := readxml.SplitTrimSpace(index.Variable)
 		var conds []readxml.Condition
@@ -453,6 +511,13 @@ func buildTableGen(schema *readxml.Schema, table readxml.Table) (tableGen, error
 		if !ok {
 			continue
 		}
+		if gen.needsPartitionRange(indexFields) {
+			for _, name := range gen.partitionRange() {
+				if _, clash := fields[name]; clash {
+					fail(index.Line, "index (%s): the query needs %q as a parameter name for the partition column range, but a column has that name; rename the column", key, name)
+				}
+			}
+		}
 		q := gen.newQuery(indexFields, conds, index.Unique, index.Method)
 		if names[q.Suffix] || funcs[q.Func] {
 			fail(index.Line, "index (%s): the generated method name %s is already used by another query", key, q.Suffix)
@@ -477,9 +542,17 @@ func (gen *tableGen) newQuery(fields []field, conds []readxml.Condition, unique 
 		params = append(params, f.Name+" "+f.GoType)
 		args = append(args, f.Name)
 		where = append(where, f.Column+" = $"+strconv.Itoa(i+1))
-		if !f.IsPrimaryKey {
-			columns = append(columns, "dirty"+gen.TypeName+f.MethodName)
+		if bit := gen.dirtyBit(f); bit != "0" {
+			columns = append(columns, bit)
 		}
+	}
+	partitionArgs := gen.partitionEqual(fields)
+	if gen.needsPartitionRange(fields) {
+		r, n := gen.partitionRange(), len(fields)
+		params = append(params, r[0]+", "+r[1]+" int64")
+		args = append(args, r[0], r[1])
+		where = append(where, fmt.Sprintf("%s BETWEEN $%d AND $%d", gen.Partition.Column, n+1, n+2))
+		partitionArgs = r[0] + ", " + r[1]
 	}
 	q := queryMethod{
 		Suffix: "By" + strings.Join(name, ""),
@@ -487,12 +560,16 @@ func (gen *tableGen) newQuery(fields []field, conds []readxml.Condition, unique 
 		Params: strings.Join(params, ", "),
 		Args:   strings.Join(args, ", "),
 		IsList: !unique,
+
+		PartitionArgs: partitionArgs,
 	}
 	if conds != nil {
 		q.Suffix, q.Func = method, "queryWhere"+method
 		where = append(where, readxml.WhereSQL(conds, quoteIdent))
-		for _, c := range conds {
-			columns = append(columns, "dirty"+gen.TypeName+readxml.PascalCase(c.Variable))
+		if gen.Partition == nil {
+			for _, c := range conds {
+				columns = append(columns, "dirty"+gen.TypeName+readxml.PascalCase(c.Variable))
+			}
 		}
 	}
 	q.Where = strings.Join(where, " AND ")
@@ -518,7 +595,9 @@ func (gen *tableGen) addSelectEntries(entries map[string]*selectEntry, cols []fi
 			n := "$" + strconv.Itoa(i+1)
 			where = append(where, f.Column+" = "+n)
 			doc = append(doc, readxml.SnakeCase(f.Name)+" = "+n)
-			columns = append(columns, gen.dirtyBit(f))
+			if bit := gen.dirtyBit(f); bit != "0" {
+				columns = append(columns, bit)
+			}
 		}
 		e := entries[method]
 		switch {
@@ -531,6 +610,10 @@ func (gen *tableGen) addSelectEntries(entries map[string]*selectEntry, cols []fi
 				Args:    strings.Join(args, ""),
 				Where:   strings.Join(where, " AND "),
 				Columns: cmp.Or(strings.Join(columns, " | "), "0"),
+			}
+			e.StepType, e.PartitionArgs = e.Type, gen.partitionEqual(eq)
+			if gen.needsPartitionRange(eq) {
+				e.Between, e.StepType = true, e.Type+gen.Partition.MethodName+"Between"
 			}
 			if len(doc) > 0 {
 				e.Doc = "WHERE " + strings.Join(doc, " AND ")
@@ -547,15 +630,35 @@ func (gen *tableGen) addSelectEntries(entries map[string]*selectEntry, cols []fi
 				Bit:       gen.dirtyBit(next),
 				WhereType: e.Type + "Where" + next.MethodName,
 				AndType:   e.Type + "And" + next.MethodName,
+				OrderOnly: e.Between && next.Name == gen.Partition.Name,
 			})
 		}
 	}
 	return ""
 }
 
-// dirtyBit 是列给 CheckPredicate 的 dirty 位；主键不能改，是 0。
+// needsPartitionRange 报告等值列是 eq 的查询要不要另外给分区列的范围：分区表的查询没有定住分区列时，
+// PostgreSQL 会扫每一个分区，结果是对的，只是随月份越来越慢，所以生成的 API 要求必须给。
+func (gen *tableGen) needsPartitionRange(eq []field) bool {
+	return gen.Partition != nil && !slices.ContainsFunc(eq, func(f field) bool { return f.Name == gen.Partition.Name })
+}
+
+// partitionEqual 是等值列 eq 里有分区列时给 CheckPartitionRange 的参数（两头都是这一列的值），没有时为空。
+func (gen *tableGen) partitionEqual(eq []field) string {
+	if gen.Partition == nil || gen.needsPartitionRange(eq) {
+		return ""
+	}
+	return gen.Partition.Name + ", " + gen.Partition.Name
+}
+
+// partitionRange 是 ListByXxx 上分区列范围的两个参数名：createdAtFrom, createdAtTo。
+func (gen *tableGen) partitionRange() [2]string {
+	return [2]string{gen.Partition.Name + "From", gen.Partition.Name + "To"}
+}
+
+// dirtyBit 是列给 CheckPredicate 的 dirty 位；主键不能改、分区表插入后不能改，是 0。
 func (gen *tableGen) dirtyBit(f field) string {
-	if f.IsPrimaryKey {
+	if f.IsPrimaryKey || gen.Partition != nil {
 		return "0"
 	}
 	return "dirty" + gen.TypeName + f.MethodName

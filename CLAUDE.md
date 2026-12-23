@@ -58,10 +58,12 @@ pdb.xml ──readxml──┬─> gen/ddl  连库内省 → CREATE/ALTER DDL（
 - 范围、排序、LIMIT 查询用 Select 链：`XxxTable.SelectByUid(ctx, uid).WhereSeq(">", since).OrderBySeq().Desc().Limit(n).List()`（`First()` 取一行），入口和每一步的类型按主键和普通索引的前缀生成，只带合法的下一步，写错的链编不过（`ptable/select_misuse_test.go`）；运算符写错、`Where` 和 `And` 同一边才在运行时 panic。实现在 `dbctx/select.go`，生成器里是 `selectEntry`。pdb.xml 不写查询，更复杂的照旧手写进 `ext_*.go`。带 LIMIT 时本事务有这张表还没落库的删除会 panic（`dbctx.CheckNoPendingDelete`）。规则见 [docs/design.md](docs/design.md) 第 4 节。
 - 部分索引：`<index variable="uid" where="state=0, flag=true" method="PendingByUid"/>` 生成 `ListPendingByUid`（unique 时 `Get` 前缀），`variable` 可省（索引建在主键上，查询无参数）。`where` 只支持 bool 和整数列，常量写进 SQL 而不是 `$n` 参数（否则规划器用不上部分索引）。规则见 [docs/design.md](docs/design.md) 第 4 节。
 - `<table lock="uid">`：每一行由 key 等于这一列的值的 bigint 咨询锁保护，生成的实体实现 `dbctx.Owned`，事务没持有这把锁时查出来的行只读（`SetXxx` / `Delete` panic）。归某个玩家的表都应该写，规则见 design.md 2.8。
-- 主键必须是 `int64` 且 `autoIncrement="true"`：不出现在 INSERT 的字段列表里，靠 `RETURNING id` 回填，也不参与 UPDATE。`primaryKey` 的 `start` / `step` 生成 `START WITH` / `INCREMENT BY`；只影响 identity 首次创建，已存在的 identity 不会被自动修改。
+- 分区的只追加表：`<partition variable="createdAt" days="30"/>`（可选 `start`），分区列是 int64、约定存 **unix 秒**，`days` 天一个分区，接着库里已有的分区往后切。主键可以写几列、必须含分区列、不能自增；插入后不能改、不能删；没给分区列等值的查询必须给范围（Select 链的 `CreatedAtBetween(from, to)`、`ListByXxx` 末尾的两个参数），漏写编不过，写反或者不是 unix 秒时 panic（`dbctx.CheckPartitionRange`）。一次插几行用 `InsertAll`（一次往返）。genddl 只建父表，分区由服务调 `XxxTable.CreatePartitions(ctx, from, to)` 建（`dbctx/partition.go`）。模板是 `appendTemplate`，查询和 Select 链两段（`queriesTemplate` / `selectsTemplate`）和普通表共用。规则见 [docs/design.md](docs/design.md) 4.1。
+- 其他表的主键必须是 `int64` 且 `autoIncrement="true"`：不出现在 INSERT 的字段列表里，靠 `RETURNING id` 回填，也不参与 UPDATE。`primaryKey` 的 `start` / `step` 生成 `START WITH` / `INCREMENT BY`；只影响 identity 首次创建，已存在的 identity 不会被自动修改。
 - SQL 里的表名带 schema（`"public"."user_mail"`，`schema` 属性默认 `public`），和 DDL 建表的位置一致，不依赖连接的 search_path。`TableName()` 仍然是不带 schema 的表名（身份表的 key、日志和错误信息）。
 - 表名只能是小写字母开头的 snake_case：它同时是 SQL 表名、文件名和 Go 名字的一部分。
 - `ptable/` 下的 `<表名>.pdb.go` 全部是生成产物，不要手改；改结构要改 `pdb.xml`、必要时改模板，然后重新生成并提交。`ptable/delete_test.go`、`ptable/select_misuse_test.go` 是手写测试，`ptable/testdata/selectmisuse/` 是后者编译的故意写错的包（在 testdata 里，`./...` 不碰）。
+- `dbpool/testdata/partition/` 是分区表集成测试（`dbpool/partition_test.go`）用的 pdb.xml 和生成代码，schema 是测试自己建、自己删的 `pdbgen_partition_test`。改了模板也要重新生成它（`TestPtableIsUpToDate` 一起检查）：`go run ./gen/bean -schema ./dbpool/testdata/partition/pdb.xml`。
 
 ## 运行时架构
 

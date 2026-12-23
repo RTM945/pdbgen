@@ -190,7 +190,7 @@ var selectTableUser = dbctx.SelectTable[*User]{
 	Table:  "user",
 	DBName: DBName,
 	Head:   selectAllUser,
-	PK:     "\"id\"",
+	PK:     []string{"\"id\""},
 	Scan:   scanUser,
 }
 

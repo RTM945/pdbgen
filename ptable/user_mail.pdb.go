@@ -267,7 +267,7 @@ var selectTableMail = dbctx.SelectTable[*Mail]{
 	Table:  "user_mail",
 	DBName: DBName,
 	Head:   selectAllMail,
-	PK:     "\"id\"",
+	PK:     []string{"\"id\""},
 	Scan:   scanMail,
 }
 

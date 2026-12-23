@@ -244,7 +244,7 @@ var selectTableGMMail = dbctx.SelectTable[*GMMail]{
 	Table:  "user_gm_mail",
 	DBName: DBName,
 	Head:   selectAllGMMail,
-	PK:     "\"id\"",
+	PK:     []string{"\"id\""},
 	Scan:   scanGMMail,
 }
 

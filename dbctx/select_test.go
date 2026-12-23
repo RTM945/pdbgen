@@ -10,7 +10,7 @@ import (
 var selectTestTable = &SelectTable[*testRecord]{
 	Table: "t",
 	Head:  `SELECT "id" FROM "public"."t"`,
-	PK:    `"id"`,
+	PK:    []string{`"id"`},
 }
 
 const selectTestHead = `SELECT "id" FROM "public"."t"`
@@ -94,6 +94,26 @@ func TestSelectQueryWithoutEquality(t *testing.T) {
 		if got != tc.want || !reflect.DeepEqual(args, tc.args) {
 			t.Errorf("\n got  %s %v\n want %s %v", got, args, tc.want, tc.args)
 		}
+	}
+}
+
+// TestSelectBetween 分区列的范围拼在等值条件后面，后面的参数接着编号；复合主键补上排序列以外的各列；
+// 同一个前缀分出几条查询时参数不共用。
+func TestSelectBetween(t *testing.T) {
+	table := &SelectTable[*testRecord]{Table: "t", Head: selectTestHead, PK: []string{`"uid"`, `"seq"`, `"at"`}}
+	base := NewSelect(context.Background(), table, `"uid" = $1`, 0, int64(7))
+	a, b := base.Between(`"at"`, 100, 200), base.Between(`"at"`, 300, 400)
+	got, args := a.Where(`"seq"`, 0, ">", 5).OrderBy(`"seq"`, 0).Desc().query(3)
+	want := selectTestHead + ` WHERE "uid" = $1 AND "at" BETWEEN $2 AND $3 AND "seq" > $4 ORDER BY "seq" DESC, "uid" DESC, "at" DESC LIMIT $5`
+	if got != want || !reflect.DeepEqual(args, []any{int64(7), int64(100), int64(200), 5, 3}) {
+		t.Errorf("\n got  %s %v\n want %s", got, args, want)
+	}
+	if _, args := b.OrderBy(`"at"`, 0).query(0); !reflect.DeepEqual(args, []any{int64(7), int64(300), int64(400)}) {
+		t.Errorf("两条查询共用了参数: %v", args)
+	}
+	got, _ = NewSelect(context.Background(), table, "", 0).Between(`"at"`, 1, 2).OrderBy(`"at"`, 0).query(0)
+	if want := selectTestHead + ` WHERE "at" BETWEEN $1 AND $2 ORDER BY "at", "uid", "seq"`; got != want {
+		t.Errorf("\n got  %s\n want %s", got, want)
 	}
 }
 

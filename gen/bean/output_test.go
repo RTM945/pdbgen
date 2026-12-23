@@ -23,7 +23,12 @@ func parseSchema(t *testing.T, src string) *readxml.Schema {
 // TestPtableIsUpToDate 仓库里的 ptable 是由 pdb.xml 生成的最新结果，也没有残留的旧生成文件。
 // 改了 pdb.xml、模板或者生成器，都要重新生成：go run ./gen/bean -schema ./pdb.xml
 func TestPtableIsUpToDate(t *testing.T) {
-	const schemaFile = "../../pdb.xml"
+	for _, schemaFile := range []string{"../../pdb.xml", "../../dbpool/testdata/partition/pdb.xml"} {
+		t.Run(schemaFile, func(t *testing.T) { checkUpToDate(t, schemaFile) })
+	}
+}
+
+func checkUpToDate(t *testing.T, schemaFile string) {
 	schema, err := readxml.LoadSchema(schemaFile)
 	if err != nil {
 		t.Fatal(err)

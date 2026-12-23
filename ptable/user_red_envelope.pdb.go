@@ -219,7 +219,7 @@ var selectTableRedEnvelope = dbctx.SelectTable[*RedEnvelope]{
 	Table:  "user_red_envelope",
 	DBName: DBName,
 	Head:   selectAllRedEnvelope,
-	PK:     "\"id\"",
+	PK:     []string{"\"id\""},
 	Scan:   scanRedEnvelope,
 }
 

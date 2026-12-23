@@ -139,6 +139,9 @@ b.SetTotal(42)
 | 删了某张表的行、还没落库，再带 LIMIT 查这张表（Select 链的 `Limit` / `First`） | panic（见 2.3） |
 | Select 链的 `Where<列>` / `And<列>` 用了 `>`、`>=`、`<`、`<=` 以外的运算符（包括 `=`），`Where` 和 `And` 在同一边，`Limit` 的 n 不大于 0 | panic；链的其余写错（列不在索引里、少了 `OrderBy`、`Limit` 后接 `First` 等）编译不过 |
 | 改声明了 `lock` 的表的行，却没有持有保护这一行的锁 | `SetXxx` / `Delete` panic（见 2.8） |
+| 改分区表（4.1）里插入过的、查出来的行 | `SetXxx` panic：只追加 |
+| 查分区表却没给分区列的范围 | 编译不过（4.1） |
+| 查分区表时分区列的范围写反，或者值不是 unix 秒（毫秒、ticks、`math.MaxInt64`） | panic（4.1） |
 | 事务外调用 `Insert` / `dbctx.AfterCommit` / `dbctx.AfterRollback` | panic |
 | 既不在事务里也不在 `dbpool.Query` 里调用 `GetByXxx` / `ListByXxx` / `GetAll` | panic |
 | 事务里调用 `dbpool.Query` | 返回 `ErrInTransaction` |
@@ -313,7 +316,7 @@ genbeans 给每张表生成 `<genOutput>/<表名>.pdb.go`。`genOutput` 相对 p
 
 生成器只接受框架支持的 schema，其余直接报错：
 
-- 主键必须是 `int64` 且 `autoIncrement="true"`（身份表、`Insert` 回填、`GetById` 缓存都按它实现）；
+- 主键必须是 `int64` 且 `autoIncrement="true"`（身份表、`Insert` 回填、`GetById` 缓存都按它实现）；分区的只追加表例外，见 4.1；
 - 除主键外至少一列，最多 64 列（`dirty` 是 `uint64` 位掩码）；
 - 列名是小写字母开头的 Go 标识符，不能是 Go 关键字（`type` 换成 `typ` / `kind`），不能和生成代码的内部名字冲突（`loaded`、`deleted`、`detached`、`dirty`、`t`、`o`、`q`、`ctx`、`query`，以及 `tableName`、`delete` 这类和实体方法同名的列）；
 - 类型只能是 `int64` / `int32` / `int16` / `int8` / `string` / `bool` / `float32` / `float64`；
@@ -327,6 +330,46 @@ genddl 的输出包在 `BEGIN; ... COMMIT;` 里（PostgreSQL 的 DDL 是事务�
 
 部分索引的条件常量直接写进查询 SQL，不用 `$n` 参数：PostgreSQL 只在查询条件能推出索引条件时才用部分索引，参数化的 `worker_enabled = $1` 在通用计划里推不出来。bool 条件写成 `"col"` / `NOT "col"`，和库里存的形式一致。条件列和 `variable` 一样进 `CheckPredicate`。genddl 生成 `CREATE [UNIQUE] INDEX IF NOT EXISTS "idx_<表>_where_<method 的 snake_case>" ... WHERE ...`；已存在的索引用 `pg_get_expr(indpred)` 读出条件，去掉括号、引号和整数类型转换后比较，对不上报错，不重建。
 
+### 4.1 按时间分区的只追加表
+
+日志、聊天记录这类只增不改、按时间清理的表，写 `<partition>`：
+
+```xml
+<table name="chat_message" bean="ChatMessage">
+    <primaryKey variable="uid,npcId,seq,createdAt"/>
+    <partition variable="createdAt" days="30"/>
+</table>
+```
+
+```go
+// 服务启动时和之后每天调一次，提前建好往后 90 天的分区
+err := dbpool.WithTx(ctx, func(ctx context.Context) error {
+    ptable.ChatMessageTable.CreatePartitions(ctx, now, now.AddDate(0, 0, 90))
+    return nil
+})
+
+ptable.ChatMessageTable.Insert(ctx, m)
+ptable.ChatMessageTable.InsertAll(ctx, []*ptable.ChatMessage{m1, m2}) // 几行一次往返
+ptable.ChatMessageTable.SelectByUidNpcId(ctx, uid, npcId).CreatedAtBetween(from, to).WhereSeq(">", seq).OrderBySeq().List()
+```
+
+- **分区列**是 int64，约定存 **unix 秒**。存成毫秒或别的单位时，值落在所有分区之外，`Insert` 当场失败（23514），不会悄悄写错。
+- **周期**：`days` 是几天一个分区，必填。第一个分区从第一次调 `CreatePartitions` 时 `from` 那天的 UTC 零点开始，之后都接着已有的往后切。想固定分界就写 `start`：`start="2026-01-05"`（UTC 零点），或者带时区的零点 `start="2026-01-05T00:00:00+08:00"`；它只在一个分区都没有时起作用。分区名是 `<表名>_YYYYMMDD`，这一段的第一天，只给人看：起止时间从库里读，不从名字推。
+- **改 `days`**：已有的分区不动，新建的按新天数接着切，不用搬数据。分区是提前建好的，所以要等它们用完才轮到新的。
+- **主键**可以是几列（逗号分隔），不能自增；主键和唯一索引都必须包含分区列，这是 PostgreSQL 的限制（0A000）。所以数据库保证不了"不含分区列的几列唯一"，比如 (uid, npcId, seq)，要靠业务的锁。
+- **只追加**：插入过的、查出来的行 `SetXxx` panic；不生成 `Delete` / `DeleteById` / `GetById` / `GetAll`，不能写 `lock`。实体没有身份（`Identity()` 恒为 0），不进身份表：同一行查两次是两个对象，因为不能改，不会互相覆盖。事务回滚时，插入过的对象照样恢复成新对象，可以改、可以重新插入。
+- **`InsertAll(ctx, objs)`** 和逐个 `Insert` 一样，但所有行合成一个 Batch，只花一次往返。一行出错整个事务回滚，错误里写着是第几行（`row 2 of 3`）；有插入过的、重复的对象时 panic，一行都不插；空的什么都不做。
+- **查询必须给分区列的范围**，不然 PostgreSQL 要扫每一个分区，结果是对的，只是随分区变多越来越慢。等值列里已经有分区列的不用另外给；没有的：
+    - Select 链的入口后面只能接 `<分区列>Between(from, to)`，之后才是 `Where` / `OrderBy`；
+    - `ListByXxx`、部分索引的 `List<Method>` 参数末尾多出 `<分区列>From, <分区列>To`。
+    - 两处都是 SQL 的 `BETWEEN`，**两头都包含**：一段接一段地查时，`to` 是下一段的开始减 1，不减的话那一秒的行会算进两段。
+    - 范围写反，或者值超过 9999 年的 unix 秒（传成了毫秒、ticks，拿 `math.MaxInt64` 当不限）时 panic（`dbctx.CheckPartitionRange`，等值查询也查）：数据库不会报错，只会返回空结果或者扫后面所有的分区。没有上限时传当前时间；`from` 可以是 0，但会扫前面所有的分区。
+    - 带 `Limit` 时，返回不到 n 行只说明这段时间里没有更多，更早的时间可能还有。
+- **建分区**：genddl 只建父表，不建分区（分区随时间变，不属于表结构）。`CreatePartitions(ctx, from, to)` 保证 [from, to] 里的每一秒都有分区：已有的不动，缺的从旁边的分区接着切，返回新建的名字；早于第一个分区的、中间的空档也会补（空档里最后一段裁短）；只能在事务里调，SQL 出错同 2.4。都有了时只有一次查询。有缺的才锁父表（`SHARE UPDATE EXCLUSIVE`）：几个实例同时建时排队，不挡这张表的读写。分区先建成普通表再 `ATTACH`，不用 `CREATE TABLE ... PARTITION OF`：后者要父表的 `ACCESS EXCLUSIVE` 锁，得等所有读写它的事务结束，期间后来的读写也被挡住。
+- 不建 DEFAULT 分区：里面有某段时间的行时，那段时间的分区就挂不上去。人工挂了 DEFAULT、`MINVALUE` / `MAXVALUE` 的分区时，`CreatePartitions` 返回错误。
+- **清旧数据**是人工 `DETACH` / `DROP` 整个分区，框架不做。
+- genddl 核对分区方式，对不上报错：PostgreSQL 不能把已有的普通表改成分区表，要另建新表、搬数据。加列、加索引改的是父表，自动传到各个分区；给数据多的分区表加索引会挡住写入，和普通表一样要手工处理。分区名也算进 63 字节的检查。
+
 ## 5. 已知缺口
 
 1. **嵌套 savepoint / 部分回滚没有实现**：只有事务级回滚，嵌套事务直接拒绝（`ErrNestedTransaction`）。
@@ -334,6 +377,7 @@ genddl 的输出包在 `BEGIN; ... COMMIT;` 里（PostgreSQL 的 DDL 是事务�
 3. **多咨询锁场景下的加锁/更新顺序**：见第 3 节，当前模型下不适用。
 4. **`dbpool.Query` 没有服务端超时**：只有客户端预算，服务端上限要靠角色级 `statement_timeout` / `transaction_timeout`（见第 3 节）。
 5. **没写 `lock` 的表，行归哪把锁只靠约定**：持有 A 的锁去改 B 的行不拦，和 B 自己的请求并发时会丢更新。归某个玩家的表都应该写 `lock`（2.8）。
+6. **分区表只有按固定天数、只追加一种**：不支持按自然月、按 uid 分区，不支持改行、删行；清旧分区要人工做（4.1）。
 
 ## 6. 设计提案
 
@@ -349,7 +393,7 @@ genddl 的输出包在 `BEGIN; ... COMMIT;` 里（PostgreSQL 的 DDL 是事务�
   - genbeans 检查文件名带平台后缀（`buildsEverywhere`）：没有人这样起表名。
   - `dbctx.Descending`：`Desc` 直接返回 `Ordered`，写两次 `Desc` 和写一次一样。
   - `Config` 里负数报错：负数当没写，`CommitTimeout` 也一样（用默认的 30s）。
-- **留着的**：写错了不报错或者很难查的检查，比如不认识的属性、标识符超过 63 字节、索引重名。
+- **留着的**：写错了不报错或者很难查的检查，比如不认识的属性、标识符超过 63 字节、索引重名、分区列的范围。
 - **影响范围**：原来能用的写法都不变，生成代码不变。
 
 ### 2026-12-22 报错和日志改成英文
@@ -358,14 +402,23 @@ genddl 的输出包在 `BEGIN; ... COMMIT;` 里（PostgreSQL 的 DDL 是事务�
 - **影响范围**：只有文字变了，错误类型、SQLSTATE、什么时候报错都不变。按中文文字匹配错误的代码要改（本来就应该用 `errors.Is` / `errors.As`）。生成代码里 `Insert` 的 panic 文字也变了，重新生成后才是英文。
 - 顺带改正：改别的锁保护的行时，旧提示说"把几个 key 都写上"，但 `AdvisoryLock` 只收一个 key，英文版去掉了这句。
 
-### 2026-12-22 慢 SQL 日志、耗时统计
+### 2026-12-22 慢 SQL 日志、耗时统计、分区表的 InsertAll
 
 - **改了什么**：
   - `pdb.xml` 新增 `slowSQLMs`（`Config.SlowSQL`）：达到它的语句记 Warn，失败的记 Error，不需要打开 `showSQL`（3.4）。
   - `Stats` 新增 `ProcedureTime`、`LockTime` 两个耗时分布（3.3）。
-- **为什么**：以前线上变慢时看不出慢在哪：日志只能全开或全关，统计只有次数。
-- **影响范围**：没配 `slowSQLMs` 时日志不变。生成代码不变。
+  - 分区表生成 `InsertAll`，几行一次往返（4.1），`dbctx` 新增 `InsertRows`。
+- **为什么**：以前线上变慢时看不出慢在哪：日志只能全开或全关，统计只有次数。插入 20 行要 20 次往返。
+- **影响范围**：没配 `slowSQLMs` 时日志不变。普通表的生成代码没有新方法。
 - **验证状态**：`go vet`、全量测试（连库）、`-race ./dbpool` 在本地 PG 18 直连通过。不记日志时，最小的 Procedure 还是 73 次分配。
+
+### 2026-12-22 支持按时间分区的只追加表
+
+- **改了什么**：`<table>` 新增 `<partition variable="..." days="..." start="..."/>`，这种表的 `<primaryKey variable>` 可以写几列（`readxml.Table.Partition`、`PrimaryKey.Variables`、两个生成器共用的 `readxml.CheckPartition`）。genddl 建 `PARTITION BY RANGE` 的父表并核对分区键，读库时跳过分区、读得到父表的索引。genbeans 给它用单独的模板（`appendTemplate`）。`dbctx` 新增 `CreatePartitions`、`PartitionedTable`、`Select.Between`、`CheckPartitionRange`、`InsertRow`、`PanicAppendOnly`；`SelectTable.PK` 从 `string` 改成 `[]string`。语义见 4.1。
+- **为什么**：分区表的主键必须带分区列，而 pdbgen 只接受 int64 自增主键，使用方只能整张手写：建表、建分区、读写各写一遍，genddl 也核对不到。做成只追加，是因为现有的用例都不改行；支持修改要让身份表、UPDATE、DELETE 都带上分区列。方案比较见 [tasks/2026-12-22-partition-table.md](tasks/2026-12-22-partition-table.md)。
+- **影响范围**：没写 `<partition>` 的表，生成代码只有 `SelectTable.PK` 那一行变了，语义不变；用了 Select 链的项目升级后要重新生成，否则编不过。
+- **验证状态**：`go vet`、`PDBGEN_REQUIRE_DB=1 go test ./...`、`CGO_ENABLED=1 PDBGEN_REQUIRE_DB=1 go test -race ./dbpool` 在本地 PG 18 直连通过。新增的集成测试覆盖：genddl 建父表、挂上分区后无事可做、加列、分区方式不符报错；`CreatePartitions` 的边界、补缺、6 个并发、改 `days` 以后接着建；别的事务写着父表时建分区不用等（换成 `PARTITION OF` 这个测试会失败）；每种查询的结果和 EXPLAIN 扫到的分区；只追加和回滚；漏写范围编不过；范围写反、单位传错 panic。
+- **未验证**：PG 18 以外的版本；经过 pgBouncer；分区很多、数据量大时的执行计划。
 
 ### 2026-12-21 生成 Select 链：索引上的范围、排序、LIMIT 查询
 

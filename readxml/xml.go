@@ -76,10 +76,12 @@ type Table struct {
 	Lock       string
 	PrimaryKey *PrimaryKey
 	Indexes    []Index
+	Partition  *Partition // 非 nil 是分区的只追加表，见 CheckPartition
 	Line       int
 }
 
 type PrimaryKey struct {
+	// Variable 是主键的列。只有分区表可以写几列（逗号分隔），见 Variables。
 	Variable      string
 	AutoIncrement bool
 	Start         int64
@@ -88,6 +90,9 @@ type PrimaryKey struct {
 	Name string
 	Line int
 }
+
+// Variables 是主键的各列。
+func (pk *PrimaryKey) Variables() []string { return SplitTrimSpace(pk.Variable) }
 
 type Index struct {
 	Variable string

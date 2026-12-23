@@ -81,6 +81,20 @@ err = logDB.WithTx(ctx, func(ctx context.Context) error {
 </pdb>
 ```
 
+聊天记录、日志这类只增不改的表可以按时间分区，分区列存 unix 秒：
+
+```xml
+<table name="chat_message" bean="ChatMessage">
+    <primaryKey variable="uid,npcId,seq,createdAt"/> 必须包含分区列
+    <partition variable="createdAt" days="30"/> 每 30 天一个分区
+</table>
+```
+
+```go
+ptable.ChatMessageTable.CreatePartitions(ctx, now, now.AddDate(0, 3, 0)) // 在事务里调；启动时和每天一次，没有分区就插不进去
+ptable.ChatMessageTable.SelectByUidNpcId(ctx, uid, npcID).CreatedAtBetween(from, to).OrderBySeq().List() // 范围必填
+```
+
 属性写错、元素写错都会报错并指出行号。全部属性和生成规则见 [docs/design.md](docs/design.md) 第 4 节。
 
 ## 生成

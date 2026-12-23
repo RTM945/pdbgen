@@ -187,8 +187,17 @@ func (p *parser) table(n *node) Table {
 			})
 			p.leaf(c)
 			t.Indexes = append(t.Indexes, ix)
+		case "partition":
+			pt := &Partition{Line: c.line}
+			p.attrs(c, map[string]any{"variable": &pt.Variable, "days": &pt.Days, "start": &pt.Start}, "variable", "days")
+			p.leaf(c)
+			if t.Partition != nil {
+				p.errorf(c.line, "<table name=%q> has more than one <partition>", t.Name)
+				continue
+			}
+			t.Partition = pt
 		default:
-			p.errorf(c.line, "unknown element <%s> in <table>; use <primaryKey> or <index>", c.name)
+			p.errorf(c.line, "unknown element <%s> in <table>; use <primaryKey>, <index> or <partition>", c.name)
 		}
 	}
 	return t

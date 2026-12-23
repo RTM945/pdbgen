@@ -12,8 +12,8 @@ import (
 type SelectTable[R Flusher] struct {
 	Table  string // 表名：身份表、CheckPredicate、报错用
 	DBName string
-	Head   string // SELECT <全部列> FROM <表>
-	PK     string // 主键列，已加引号：排序列有相同值时按它排
+	Head   string   // SELECT <全部列> FROM <表>
+	PK     []string // 主键的各列，已加引号：排序列有相同值时按它们排
 	Scan   func(Scanner) (R, error)
 }
 
@@ -167,8 +167,10 @@ func (o Ordered[R]) query(limit int) (string, []any) {
 		dir = " DESC"
 	}
 	sb.WriteString(" ORDER BY " + s.column + dir)
-	if s.column != s.table.PK {
-		sb.WriteString(", " + s.table.PK + dir) // 排序列有相同值时按主键排，结果顺序是确定的
+	for _, pk := range s.table.PK { // 排序列有相同值时按主键排，结果顺序是确定的
+		if pk != s.column {
+			sb.WriteString(", " + pk + dir)
+		}
 	}
 	if limit > 0 {
 		sb.WriteString(" LIMIT " + param(limit))
