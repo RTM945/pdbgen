@@ -159,7 +159,7 @@ func TestRunWritesNextToSchema(t *testing.T) {
 	schemaFile := filepath.Join(dir, "pdb.xml")
 	if err := os.WriteFile(schemaFile, []byte(`<pdb genOutput="./out">
   <bean name="Probe"><variable name="id" type="int64"/><variable name="uid" type="int64"/></bean>
-  <table name="probe" bean="Probe"><primaryKey variable="id" autoIncrement="true"/></table>
+  <table name="probe" bean="Probe" lock="none"><primaryKey variable="id" autoIncrement="true"/></table>
 </pdb>`), 0o644); err != nil {
 		t.Fatal(err)
 	}

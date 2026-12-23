@@ -73,7 +73,7 @@ err = logDB.WithTx(ctx, func(ctx context.Context) error {
         <variable name="todayCount" type="int32"/> 今天领了几次
     </bean>
 
-    <!-- lock="uid"：每一行归 uid 那把咨询锁管，不持有它的事务只能读 -->
+    <!-- lock="uid"：每一行归 uid 那把咨询锁管，不持有它的事务只能读。必须写明，不归哪把锁管的表写 lock="none" -->
     <table name="user_red_envelope" bean="RedEnvelope" lock="uid">
         <primaryKey variable="id" autoIncrement="true"/>
         <index variable="uid,actId" unique="true"/> 生成 GetByUidActId

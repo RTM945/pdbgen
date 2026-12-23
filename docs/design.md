@@ -139,6 +139,7 @@ b.SetTotal(42)
 | 删了某张表的行、还没落库，再带 LIMIT 查这张表（Select 链的 `Limit` / `First`） | panic（见 2.3） |
 | Select 链的 `Where<列>` / `And<列>` 用了 `>`、`>=`、`<`、`<=` 以外的运算符（包括 `=`），`Where` 和 `And` 在同一边，`Limit` 的 n 不大于 0 | panic；链的其余写错（列不在索引里、少了 `OrderBy`、`Limit` 后接 `First` 等）编译不过 |
 | 改声明了 `lock` 的表的行，却没有持有保护这一行的锁 | `SetXxx` / `Delete` panic（见 2.8） |
+| 普通表没写 `lock` | genbean 报错（见 2.8） |
 | 改分区表（4.1）里插入过的、查出来的行 | `SetXxx` panic：只追加 |
 | 查分区表却没给分区列的范围 | 编译不过（4.1） |
 | 查分区表时分区列的范围写反，或者值不是 unix 秒（毫秒、ticks、`math.MaxInt64`） | panic（4.1） |
@@ -155,6 +156,13 @@ b.SetTotal(42)
 
 生成器同样只接受框架支持的 schema（见第 4 节）。
 
+有意不做的：
+
+- **savepoint / 部分回滚**：只有事务级回滚，要能单独失败的部分放到另一个 `Procedure` 里。内存快照也得跟着分层，目前没有业务需要。
+- **自动重试**：见 3.1。
+- **一个事务持有多把锁**：见 2.8。
+- **给 bigint 咨询锁分命名空间**：bigint 形式的 key 约定只给 uid 用，别的业务锁用 `AdvisoryLock2(ns, id)`，两种 key 互不重叠。
+
 ### 2.8 行由哪把锁保护：`lock` 列
 
 玩家数据靠 uid 咨询锁串行（第 3 节）：同一个玩家的请求一个接一个执行，UPDATE 写绝对值（`SET total = 4`）才是安全的。前提是**改哪个玩家的行，就持有哪个玩家的锁**。这条以前只是约定：持有 A 的锁去改 B 的行，或者 GM 工具用 `WithTx` 忘了加锁，和 B 自己的请求并发时两个事务都提交成功，后提交的 UPDATE 覆盖先提交的，静默丢掉一次修改（审查时用探针在本地 PG 上复现过）。
@@ -170,7 +178,7 @@ b.SetTotal(42)
 - 本事务 `Insert` 的行可以改：新建的行没有别的写者。给别的玩家发邮件这类插入不需要对方的锁。
 - 双 int32 的锁（`AdvisoryLock2`）和不加锁的事务不保护任何声明了 `lock` 的行。
 - 判断用的是这一行从库里读出来时 lock 列的值。改 lock 列本身（把这一行转给另一个玩家）只要持有原来那个玩家的锁。
-- 没写 `lock` 的表不检查：全服数据、配置这类不归某个玩家的表。
+- 普通表必须写明 `lock`，漏写时 genbean 报错：玩家的表忘了写不会有别的提示，并发时才静默丢更新。全服数据、配置这类不归某个玩家的表写 `lock="none"`，框架不检查，同一行会不会被并发修改由业务自己保证。分区表只追加，不能写 `lock`。genddl 不看 `lock`，所以 `-base` 可以用没写的旧 `pdb.xml`。
 - 一个事务只处理一个玩家、只持有一把锁，不提供同时持有多把锁的写法：要改另一个玩家的数据，就给那个玩家开一个持有他的锁的 Procedure，或者改成插入。
 - 开销：登记每一行时一次类型断言和一次比较；setter 多读一个布尔字段。
 - 生成的实体实现 `dbctx.Owned`（`LockKey` / `MarkForeign`），生成代码里有 `var _ dbctx.Owned = (*X)(nil)`：这是个可选接口，签名一旦对不上检查就会悄悄失效，所以要在编译期断言。
@@ -185,12 +193,12 @@ b.SetTotal(42)
 
 - **零值用默认值**：`Config`（以及 `pdb.xml`）里没写的连接池参数沿用 pgx 的默认值（连接串里的 `pool_max_conns` 等参数照常生效），只有写了的才覆盖。负数当没写；`MinConns` 大于 `MaxConns` 时 `Open` 报错。以前没写的属性被当成 0 覆盖上去：`poolHealthCheckPeriod` 没写时 pgx 的后台 goroutine 会 panic，整个进程崩掉；`poolMaxConnLifetime` 没写时连接永不过期。
 - `statementTimeoutMs` / `idleInTransactionSessionTimeoutMs` / `lockTimeoutMs` 拼进 BEGIN：`BEGIN; SET LOCAL statement_timeout = ...; ...`。不带参数的 Exec 走简单协议，一次往返发完，所以**每个事务都有这三个超时**，加不加锁都一样，也不多花往返。不足 1ms 的超时按 1ms 下发（PostgreSQL 里 0 表示不限）。
-- `transactionTimeoutMs` 是客户端预算：一次 `Procedure`（BEGIN 到 COMMIT 前）或一次 `dbpool.Query` 回调的总时长上限。超过时返回 `ErrTimeout`（同时满足 `errors.Is(err, context.DeadlineExceeded)`）；调用方自己的 ctx 到期或被取消时不带 `ErrTimeout`，调用方能分清"服务端慢了"和"客户端走了"。pgx 默认在 ctx 到期时只断开本地连接、**不发 CancelRequest**——服务端的语句要靠 `statement_timeout` 停下来。
-- `serverTransactionTimeoutMs`（`Config.ServerTransactionTimeout`）是服务端的兜底：PG 17+ 的 `transaction_timeout`，和另外三个一起拼进 BEGIN。客户端预算到期后，服务端的事务可能还在跑，`statement_timeout` 管不住"每条都不慢、加起来很慢"，也管不住语句之间的空闲；有了它，服务端的事务也有总时长上限。注意：
+- `transactionTimeoutMs` 是客户端预算：一次 `Procedure`（BEGIN 到 COMMIT 前）或一次 `dbpool.Query` 回调的总时长上限。超过时返回 `ErrTimeout`（同时满足 `errors.Is(err, context.DeadlineExceeded)`）；调用方自己的 ctx 到期或被取消时不带 `ErrTimeout`，调用方能分清"服务端慢了"和"客户端走了"。ctx 到期时 pgx 立刻返回、关掉这条连接，并在后台另开一条连接发 CancelRequest，服务端正在跑的语句随之停下（直连实测在 0.1 秒左右）。取消请求**不保证送达**（网络断了、连不上新连接），兜底仍然靠 `statement_timeout`。
+- `serverTransactionTimeoutMs`（`Config.ServerTransactionTimeout`）是服务端的兜底：PG 17+ 的 `transaction_timeout`，和另外三个一起拼进 BEGIN。客户端预算到期后，取消请求没送到时服务端的事务可能还在跑，`statement_timeout` 管不住"每条都不慢、加起来很慢"，也管不住语句之间的空闲；有了它，服务端的事务也有总时长上限。注意：
     - 它超时是**断开整个会话**（FATAL，SQLSTATE 25P04），不是取消语句。经过 pgBouncer 时，pgBouncer 到 PG 的那条连接会被关掉，所以它只做兜底，必须**大于** `transactionTimeoutMs`（否则 `Open` 报错），让调用方先拿到 `ErrTimeout`。
     - 默认 0 不下发：PG 17 之前没有这个参数，下发了每个事务都会因为 42704 失败。
     - 在事务里 `SET LOCAL` 时，从设置的那一刻开始计时，语句之间的空闲也算（PG 18 实测）。比从 BEGIN 开始算晚的只是同一次往返里的时间。
-- `dbpool.Query` 没有事务，`SET LOCAL` 管不到；要给它服务端上限，用角色级设置 `ALTER ROLE app SET statement_timeout = '5s'`（经过 pgBouncer 事务池也生效；放在连接参数里会被 pgBouncer 拒绝）。PG 17+ 也可以在角色上设 `transaction_timeout`，它同样管自动提交的单条语句；事务里的 `SET LOCAL` 会覆盖它。
+- `dbpool.Query` 没有事务，`SET LOCAL` 管不到。预算到期时同样靠 CancelRequest 停下服务端的语句；要兜底，用角色级设置 `ALTER ROLE app SET statement_timeout = '5s'`（经过 pgBouncer 事务池也生效；放在连接参数里会被 pgBouncer 拒绝）。PG 17+ 也可以在角色上设 `transaction_timeout`，它同样管自动提交的单条语句；事务里的 `SET LOCAL` 会覆盖它。
 - `COMMIT` 不受预算和调用方取消的影响：一旦发出就要等到结果，避免"客户端不知道提交成功没有"导致重试重复发放。但最多等 `commitTimeoutMs`（`Config.CommitTimeout`，默认 30s）：网络半断时 pgx 会一直等到 TCP 超时（Linux 默认十几分钟），请求和连接都挂在那里。等不到结果（超时或连接断开）返回 `ErrCommitUnknown`：可能提交了也可能没有，内存对象不回滚，两种钩子都不执行。ROLLBACK 同样最多等这么久，等不到就关掉连接，由服务端回滚。
 - 咨询锁是**替代 `SELECT ... FOR UPDATE` 的行级串行手段**，在事务开头获取（见 3.1）。玩家请求用 try 版，GM/RPC 写请求用阻塞版（README）。单 bigint 和双 int32 是两个互不重叠的 key 空间。
 
@@ -387,19 +395,23 @@ ptable.ChatMessageTable.SelectByUidNpcId(ctx, uid, npcId).CreatedAtBetween(from,
 
 ## 5. 已知缺口
 
-1. **嵌套 savepoint / 部分回滚没有实现**：只有事务级回滚，嵌套事务直接拒绝（`ErrNestedTransaction`）。
-2. **咨询锁的 bigint key 空间只有一个**：`TryAdvisoryLock(uid)` 和别的业务用 bigint key 的锁会撞号。约定 bigint 形式只给 uid 用，其他业务锁用 `AdvisoryLock2(ns, id)`。（README 里"uid 超过 int32"的问题已经由单 bigint 形式解决。）
-3. **多咨询锁场景下的加锁/更新顺序**：见第 3 节，当前模型下不适用。
-4. **`dbpool.Query` 没有服务端超时**：只有客户端预算，服务端上限要靠角色级 `statement_timeout` / `transaction_timeout`（见第 3 节）。
-5. **没写 `lock` 的表，行归哪把锁只靠约定**：持有 A 的锁去改 B 的行不拦，和 B 自己的请求并发时会丢更新。归某个玩家的表都应该写 `lock`（2.8）。
-6. **分区表只有按固定天数、只追加一种**：不支持按自然月、按 uid 分区，不支持改行、删行；清旧分区要人工做（4.1）。
-7. **向量只有列类型**：最近邻查询要手写，不支持向量索引（4.2）。
+1. **`dbpool.Query` 的服务端兜底要自己设**：预算到期时发的取消请求不保证送达，送不到时服务端的语句会一直跑完，要在角色上设 `statement_timeout`（第 3 节）。
+2. **`lock="none"` 的表不检查并发修改**：两个事务改同一行时，后提交的覆盖先提交的（2.8）。
+3. **分区表只有按固定天数、只追加一种**：不支持按自然月、按 uid 分区，不支持改行、删行；清旧分区要人工做（4.1）。
+4. **向量只有列类型**：最近邻查询要手写，不支持向量索引（4.2）。
 
 ## 6. 设计提案
 
 - **Procedure 与 Transaction 的职责划分与命名**：[design-procedure-transaction.md](design-procedure-transaction.md)（提案，Phase 1-5 已实施）。实施时并入本文正文，并在变更记录里留痕。
 
 ## 7. 变更记录
+
+### 2026-12-23 `lock` 必须写明；更正超时后服务端的行为；整理已知缺口
+
+- **改了什么**：普通表的 `<table>` 没写 `lock` 时 genbean 报错，不归哪把锁管的表写 `lock="none"`（`readxml.NoLock`，2.8）。示例的 `user` 表写成 `lock="id"`。
+- **更正**：以前写着"ctx 到期时 pgx 不发 CancelRequest"，不对：pgx（v5.11.0）关连接时会在后台发。第 3 节已改，新增 `TestTimeoutCancelsServerStatement`。角色级 `statement_timeout` 仍然要设，用来兜底。
+- **已知缺口**：savepoint、bigint key 空间这两条是有意的取舍，挪到 2.7；"多把锁的顺序"删掉，一个事务只有一把锁。
+- **影响范围**：运行时行为不变。升级后重新生成时，没写 `lock` 的普通表要补上；写 `lock="none"` 生成的代码和以前没写时一样。
 
 ### 2026-12-22 文档改成默认直连
 
@@ -621,7 +633,7 @@ ptable.ChatMessageTable.SelectByUidNpcId(ctx, uid, npcId).CreatedAtBetween(from,
 - **为什么**：同一行在一个事务里被两条查询路径各查一次会得到两个对象，提交时两条 UPDATE 各写各的绝对值，同一列被改两次时后写的静默覆盖先写的——这是框架里唯一会静默丢数据的场景。把它变成响的。
 - **影响范围**：只影响事务内的查询路径（`GetXxx`）；`SelectXxx` / `Query` 非事务路径不登记、不检测。`Flusher` 是接口，加方法会波及所有实现——当前实现只有生成代码，已同步重新生成。
 - **验证状态**：`dbpool/transaction_test.go` 用最小 Flusher 替身覆盖检测逻辑（重复行 panic、同指针不误报、不同行/不同表不误报、主键为 0 跳过）；`dbpool/duplicate_test.go` 对真实 PG 覆盖端到端行为（混合查询路径触发 panic 且事务回滚、只有一方脏也照样拦、跨事务不误报）。`go vet ./...` 干净。**注：重复行 panic 已在 2026-10-20 被身份表取代，见上一条变更记录。**
-- **未验证**：`ListByYyy` 与后续单行查询组合时的检测行为（见已知缺口 4，只有设计推理没有测试）。
+- **未验证**：`ListByYyy` 与后续单行查询组合时的检测行为（只有设计推理没有测试）。
 
 ### 2026-10-16 放弃事务级身份表（被上面的方案取代）
 

@@ -33,7 +33,7 @@
         <variable name="createdAt" type="int64"/>
         <variable name="token" type="string"/>
     </bean>
-    <table name="user" bean="user">
+    <table name="user" bean="user" lock="id">
         <!-- start/step 生成 START WITH / INCREMENT BY；step 省略或 1 表示默认步长 -->
         <primaryKey variable="id" autoIncrement="true" start="1000"/>
     </table>
@@ -47,7 +47,8 @@
         <variable name="total" type="int32"/> 总共领了几次
     </bean>
 
-    <table name="user_red_envelope" bean="RedEnvelope">
+    <!-- 归玩家的表应该写 lock="uid"。这里写 none 是因为 dbpool 的集成测试拿它当"没有锁保护的表"，在不加锁的事务里改 -->
+    <table name="user_red_envelope" bean="RedEnvelope" lock="none">
         <primaryKey variable="id" autoIncrement="true"/>
         <index variable="uid,actId" unique="true"/>
     </table>
@@ -63,7 +64,8 @@
     </bean>
 
     <!-- lock="uid"：每一行由 key 等于 uid 的咨询锁保护，修改要在 ProcedureOptions{Lock: AdvisoryLock(uid)}
-         （或 TryAdvisoryLock(uid)）的事务里，否则 SetXxx / Delete panic。见 docs/design.md 2.8 -->
+         （或 TryAdvisoryLock(uid)）的事务里，否则 SetXxx / Delete panic。不归哪把锁管的表写 lock="none"，
+         两样都不写时 genbean 报错。见 docs/design.md 2.8 -->
     <table name="user_mail" bean="Mail" lock="uid">
         <primaryKey variable="id" autoIncrement="true"/>
         <index variable="uid,confId" unique="false"/>
@@ -80,7 +82,8 @@
         <variable name="condition" type="string"/> 条件 应该需要脚本引擎执行
     </bean>
 
-    <table name="user_gm_mail" bean="GMMail">
+    <!-- 全服邮件，不归哪个玩家 -->
+    <table name="user_gm_mail" bean="GMMail" lock="none">
         <primaryKey variable="id" autoIncrement="true"/>
     </table>
 </pdb>

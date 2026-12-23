@@ -16,6 +16,7 @@ func probeSchema(vars []readxml.Variable, indexes ...readxml.Index) *readxml.Sch
 		Tables: []readxml.Table{{
 			Name:       "probe",
 			Bean:       "Probe",
+			Lock:       readxml.NoLock,
 			PrimaryKey: &readxml.PrimaryKey{Variable: "id", AutoIncrement: true},
 			Indexes:    indexes,
 		}},
@@ -213,7 +214,7 @@ func TestBuildTableGenRejects(t *testing.T) {
 // TestCheckTablesRejectsSharedBean 一个 bean 只能映射一张表。
 func TestCheckTablesRejectsSharedBean(t *testing.T) {
 	s := probeSchema([]readxml.Variable{{Name: "name", Type: "string"}})
-	s.Tables = append(s.Tables, readxml.Table{Name: "probe2", Bean: "Probe", PrimaryKey: s.Tables[0].PrimaryKey})
+	s.Tables = append(s.Tables, readxml.Table{Name: "probe2", Bean: "Probe", Lock: readxml.NoLock, PrimaryKey: s.Tables[0].PrimaryKey})
 	if errs := checkTables(s); len(errs) != 1 || !strings.Contains(errs[0], "a bean can only be used by one table") {
 		t.Fatalf("期望拒绝共用 bean，实际: %v", errs)
 	}
@@ -224,7 +225,7 @@ func withLock(s *readxml.Schema, lock string) *readxml.Schema {
 	return s
 }
 
-// TestGenerateTableLock 声明了 lock 的表：实体实现 dbctx.Owned，SetXxx / Delete 先查 foreign；没声明的表不生成这些。
+// TestGenerateTableLock 声明了 lock 的表：实体实现 dbctx.Owned，SetXxx / Delete 先查 foreign；lock="none" 的表不生成这些。
 func TestGenerateTableLock(t *testing.T) {
 	vars := []readxml.Variable{{Name: "uid", Type: "int64"}, {Name: "state", Type: "int32"}}
 	src := generate(t, withLock(probeSchema(vars), "uid"))
@@ -240,6 +241,18 @@ func TestGenerateTableLock(t *testing.T) {
 
 	plain := generate(t, probeSchema(vars))
 	if strings.Contains(plain, "foreign") || strings.Contains(plain, "LockKey") {
-		t.Fatalf("没声明 lock 的表不应该生成归属检查:\n%s", plain)
+		t.Fatalf(`lock="none" 的表不应该生成归属检查:`+"\n%s", plain)
 	}
+}
+
+// TestLockMustBeDeclared 普通表必须写明 lock，漏写报错；分区表只追加，不用写（partitionXML 就没写）。
+func TestLockMustBeDeclared(t *testing.T) {
+	_, err := generateAll(parseSchema(t, `<pdb>
+  <bean name="Probe"><variable name="id" type="int64"/><variable name="uid" type="int64"/></bean>
+  <table name="probe" bean="Probe"><primaryKey variable="id" autoIncrement="true"/></table>
+</pdb>`))
+	if err == nil || !strings.Contains(err.Error(), `pdb.xml:3: table "probe": missing lock: write lock="uid"`) || !strings.Contains(err.Error(), `lock="none"`) {
+		t.Fatalf("漏写 lock 应该报错，带行号和两种写法，实际: %v", err)
+	}
+	generate(t, parseSchema(t, partitionXML("", "")))
 }
