@@ -100,10 +100,20 @@ func (t *sqlTx) SendBatch(ctx context.Context, b *pgx.Batch) pgx.BatchResults {
 	return t.call().SendBatch(ctx, b)
 }
 
+// errCommitNotSent 表示连接早就断了（或者还有没读完的结果），COMMIT 没有发出去。
+var errCommitNotSent = errors.New("pdbgen: the connection is unusable, COMMIT was not sent")
+
 // Commit 发 COMMIT 并把连接还回池。事务之前已经出错时 PostgreSQL 把 COMMIT 当成 ROLLBACK，返回 pgx.ErrTxCommitRollback。
 func (t *sqlTx) Commit(ctx context.Context) error {
+	// 发之前看连接还能不能用，不能事后看 pgconn.SafeToRetry：发出去之后连接断了，pgx 报的也是 "conn closed"，
+	// 它的 SafeToRetry 同样是 true，而这时数据库可能已经提交了
+	pc := t.conn.Conn().PgConn()
+	unusable := pc.IsClosed() || pc.IsBusy()
 	tag, err := t.control(ctx, "commit")
 	t.release()
+	if err != nil && unusable {
+		return fmt.Errorf("%w: %w", errCommitNotSent, err)
+	}
 	if err == nil && tag.String() == "ROLLBACK" {
 		return pgx.ErrTxCommitRollback
 	}

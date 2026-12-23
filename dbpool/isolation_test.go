@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 
 	"pdbgen/dbctx"
@@ -82,16 +83,22 @@ func TestIsolationLevel(t *testing.T) {
 	}
 }
 
-// waitBlocked 等到有连接在排队等 key 这把 bigint 锁。
-func waitBlocked(ctx context.Context, key int64) error {
-	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(time.Millisecond) {
-		var n int
-		if err := active.Load().pool.QueryRow(ctx, `SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND NOT granted AND objsubid = 1
-			AND classid::bigint = (($1::bigint >> 32) & 4294967295) AND objid::bigint = ($1::bigint & 4294967295)`, key).Scan(&n); err != nil || n > 0 {
-			return err
+// waitBlocked 等到有连接在排队等 key 这把 bigint 锁，返回它的后端 PID，最多等 5 秒。q 不能是正在排队的那个池：
+// 池里只有一条连接时，查询自己也拿不到连接。
+func waitBlocked(ctx context.Context, q dbctx.Querier, key int64) (pid int32, err error) {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	for {
+		err := q.QueryRow(ctx, `SELECT pid FROM pg_locks WHERE locktype = 'advisory' AND NOT granted AND objsubid = 1
+			AND classid::bigint = (($1::bigint >> 32) & 4294967295) AND objid::bigint = ($1::bigint & 4294967295)`, key).Scan(&pid)
+		if err == nil {
+			return pid, nil
 		}
+		if !errors.Is(err, pgx.ErrNoRows) {
+			return 0, fmt.Errorf("find who is waiting for lock %d: %w", key, err)
+		}
+		time.Sleep(time.Millisecond)
 	}
-	return fmt.Errorf("nobody is waiting for lock %d", key)
 }
 
 // TestLockWaitReadsCommitted 两个请求同时给一个玩家发同一封邮件，没有才插。后一个等到锁之后必须看到前一个插的行，
@@ -123,7 +130,8 @@ func TestLockWaitReadsCommitted(t *testing.T) {
 				wg.Go(func() {
 					errB = second.Procedure(t.Context(), lock, func(ctx context.Context) error { foundB = receive(ctx); return nil })
 				})
-				return waitBlocked(t.Context(), uid) // 确认后一个在等锁了才提交
+				_, err := waitBlocked(t.Context(), active.Load().pool, uid) // 确认后一个在等锁了才提交
+				return err
 			})
 			wg.Wait()
 			if rows := countMails(t, "uid = $1", uid); errA != nil || errB != nil || foundA != 0 || foundB != 1 || rows != 1 {

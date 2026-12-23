@@ -191,12 +191,12 @@ func (d *DB) commit(ctx context.Context, tx interface{ Commit(context.Context) e
 //   - COMMIT 时 PostgreSQL 报 ERROR（延迟约束、延迟触发器、串行化失败）。FATAL 不算：连接是在哪一步断的不知道。
 //     08007 / 40003 也不算：这两个 SQLSTATE 的意思就是"结果未知"；
 //     SeverityUnlocalized 只有 PostgreSQL 自己会填，中间的代理（pgBouncer）报的错不会当成确定的结果；
-//   - 连接早就断了，COMMIT 没有发出去。
+//   - 连接早就断了，COMMIT 没有发出去（errCommitNotSent）。
 func notCommitted(err error) bool {
 	if pgErr, ok := errors.AsType[*pgconn.PgError](err); ok {
 		return pgErr.SeverityUnlocalized == "ERROR" && pgErr.Code != "08007" && pgErr.Code != "40003"
 	}
-	return errors.Is(err, pgx.ErrTxCommitRollback) || pgconn.SafeToRetry(err)
+	return errors.Is(err, pgx.ErrTxCommitRollback) || errors.Is(err, errCommitNotSent)
 }
 
 // rollback 恢复内存对象，回滚 SQL 事务，再执行 AfterRollback 钩子。
@@ -235,6 +235,7 @@ func (d *DB) runHooks(ctx context.Context, kind string, hooks []func(context.Con
 
 // failed 记一次没有提交的 Procedure，返回交给调用方的错误：预算到期造成的带上 ErrTimeout。
 func (d *DB) failed(ctx context.Context, err error) error {
+	err = interrupted(ctx, err)
 	switch {
 	case errors.Is(err, ErrAdvisoryLockNotAcquired):
 		d.stats.busy.Add(1)

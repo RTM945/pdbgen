@@ -176,6 +176,8 @@ type tableGen struct {
 	UpdateFields []field // 除主键外的列，与 dirty 位一一对应
 	PK           field
 	PKColumns    []string // 主键的各列，已加引号
+	PKParam      string   // 主键的参数名：id
+	PKsParam     string   // 按一组主键查的参数名：ids
 	Lock         *field   // pdb.xml 的 lock 列：行的修改要持有 key 等于它的 bigint 咨询锁；nil 表示不检查
 
 	// 分区的只追加表（appendTemplate）才有。这时 PK 是零值，UpdateFields 是全部列
@@ -354,7 +356,7 @@ func buildTableGen(schema *readxml.Schema, table readxml.Table) (tableGen, error
 		fields[v.Name] = f
 		gen.Fields = append(gen.Fields, f)
 		if f.IsPrimaryKey {
-			gen.PK = f
+			gen.PK, gen.PKParam, gen.PKsParam = f, gen.paramNames(f.Name)[0], gen.paramNames(f.Name + "s")[0]
 		} else {
 			gen.UpdateFields = append(gen.UpdateFields, f)
 		}
@@ -445,22 +447,11 @@ func buildTableGen(schema *readxml.Schema, table readxml.Table) (tableGen, error
 		for i, name := range vars {
 			indexFields[i] = fields[name]
 		}
-		if gen.needsPartitionRange(indexFields) {
-			for _, name := range gen.partitionRange() {
-				if _, clash := fields[name]; clash {
-					fail(index.Line, "index (%s): the query needs %q as a parameter name for the partition column range, but a column has that name; rename the column", key, name)
-				}
-			}
-		}
 		gen.QueryMethods = append(gen.QueryMethods, gen.newQuery(indexFields, conds, index.Unique, index.Method))
 		if index.Batch {
-			i := slices.IndexFunc(vars[:max(len(vars)-1, 0)], func(name string) bool { return name == "len" || name == "nil" })
-			switch {
-			case conds != nil || gen.Partition != nil:
+			if conds != nil || gen.Partition != nil {
 				fail(index.Line, "index (%s): batch=\"true\" is not supported on a partial index (where) or a partitioned table", key)
-			case i >= 0: // 参数名会盖住批量查询里用的内置名字
-				fail(index.Line, "index (%s): batch=\"true\" cannot be used because the generated query needs the Go name %q; rename column %q or remove batch", key, vars[i], vars[i])
-			default:
+			} else {
 				gen.QueryMethods = append(gen.QueryMethods, gen.newBatchQuery(indexFields))
 			}
 		}
@@ -474,23 +465,29 @@ func buildTableGen(schema *readxml.Schema, table readxml.Table) (tableGen, error
 // newQuery 生成一组查询。conds 是部分索引的条件：常量直接写进 SQL（不用 $n 参数），规划器才能确定查询能用部分索引；
 // 条件列也进 CheckPredicate，改了还没落库就按条件查，查到的是旧数据。
 func (gen *tableGen) newQuery(fields []field, conds []readxml.Condition, unique bool, method string) queryMethod {
-	var name, params, args, where, columns []string
+	var name, args, params, where, columns []string
+	for _, f := range fields {
+		args = append(args, f.Name)
+	}
+	ranged := gen.needsPartitionRange(fields)
+	if ranged {
+		args = append(args, gen.Partition.Name+"From", gen.Partition.Name+"To")
+	}
+	args = gen.paramNames(args...)
 	for i, f := range fields {
 		name = append(name, f.MethodName)
-		params = append(params, f.Name+" "+f.GoType)
-		args = append(args, f.Name)
+		params = append(params, args[i]+" "+f.GoType)
 		where = append(where, f.Column+" = $"+strconv.Itoa(i+1))
 		if bit := gen.dirtyBit(f); bit != "0" {
 			columns = append(columns, bit)
 		}
 	}
-	partitionArgs := gen.partitionEqual(fields)
-	if gen.needsPartitionRange(fields) {
-		r, n := gen.partitionRange(), len(fields)
-		params = append(params, r[0]+", "+r[1]+" int64")
-		args = append(args, r[0], r[1])
+	partitionArgs := gen.partitionEqual(fields, args)
+	if ranged {
+		n := len(fields)
+		partitionArgs = args[n] + ", " + args[n+1]
+		params = append(params, partitionArgs+" int64")
 		where = append(where, fmt.Sprintf("%s BETWEEN $%d AND $%d", gen.Partition.Column, n+1, n+2))
-		partitionArgs = r[0] + ", " + r[1]
 	}
 	q := queryMethod{
 		Suffix: "By" + strings.Join(name, ""),
@@ -516,21 +513,41 @@ func (gen *tableGen) newQuery(fields []field, conds []readxml.Condition, unique 
 }
 
 // newBatchQuery 生成最后一列给一组值的查询，名字是最后一列加 s：ListByUidConfIds(ctx, uid, confIds)。
-// 参数名和前面的列重了就接着加 s：索引 (tags, tag) 是 ListByTagsTags(ctx, tags, tagss)。
 func (gen *tableGen) newBatchQuery(fields []field) queryMethod {
 	fields = slices.Clone(fields)
 	last := &fields[len(fields)-1]
 	q := gen.newQuery(fields, nil, false, "")
 	eq := fmt.Sprintf("%s = $%d", last.Column, len(fields))
 	q.Where = strings.TrimSuffix(q.Where, eq) + fmt.Sprintf("%s = ANY($%d)", last.Column, len(fields))
-	name := last.Name + "s"
-	for slices.ContainsFunc(fields, func(f field) bool { return f.Name == name }) {
-		name += "s"
-	}
-	last.Name, last.MethodName, last.GoType = name, last.MethodName+"s", "[]"+last.GoType
+	last.Name, last.MethodName, last.GoType = last.Name+"s", last.MethodName+"s", "[]"+last.GoType
 	named := gen.newQuery(fields, nil, false, "")
-	q.Suffix, q.Func, q.Params, q.Args, q.BatchArg = named.Suffix, named.Func, named.Params, named.Args, last.Name
+	q.Suffix, q.Func, q.Params, q.Args = named.Suffix, named.Func, named.Params, named.Args
+	args := strings.Split(q.Args, ", ")
+	q.BatchArg = args[len(args)-1]
 	return q
+}
+
+// paramNames 给一个查询方法的参数起名：就是 names（列名），和前面的参数、函数体里用的名字重名时接着加 s。
+// 比如索引 (tags, tag) 的批量查询是 ListByTagsTags(ctx, tags, tagss)。所有查询的参数都在这里起名，列名不用避开它们。
+func (gen *tableGen) paramNames(names ...string) []string {
+	result := slices.Clone(names)
+	for i, name := range names {
+		for gen.usedInBody(name) || slices.Contains(result[:i], name) || name != names[i] && slices.Contains(names[i+1:], name) {
+			name += "s"
+		}
+		result[i] = name
+	}
+	return result
+}
+
+// usedInBody 报告查询方法的函数体要不要用 name 这个名字，参数叫这个名字就把它盖住了。
+// ctx、q、query 这些固定的名字不在这里：它们不能当列名（reservedNames）。
+func (gen *tableGen) usedInBody(name string) bool {
+	switch name {
+	case "len", "nil", "true", "false", "scan" + gen.TypeName, "selectColumns" + gen.TypeName, "selectTable" + gen.TypeName:
+		return true
+	}
+	return slices.ContainsFunc(gen.UpdateFields, func(f field) bool { return gen.dirtyBit(f) == name })
 }
 
 // addSelectEntries 把索引 cols 的每个前缀 cols[:k]（k < len(cols)）记成入口，cols[k] 记成它的下一列。
@@ -540,14 +557,17 @@ func (gen *tableGen) addSelectEntries(entries map[string]*selectEntry, cols []fi
 		eq := cols[:k]
 		method := "Select"
 		var key, params, args, where, doc, columns []string
+		for _, f := range eq {
+			key = append(key, f.Name)
+		}
+		names := gen.paramNames(key...)
 		for i, f := range eq {
 			if i == 0 {
 				method += "By"
 			}
 			method += f.MethodName
-			key = append(key, f.Name)
-			params = append(params, ", "+f.Name+" "+f.GoType)
-			args = append(args, ", "+f.Name)
+			params = append(params, ", "+names[i]+" "+f.GoType)
+			args = append(args, ", "+names[i])
 			n := "$" + strconv.Itoa(i+1)
 			where = append(where, f.Column+" = "+n)
 			doc = append(doc, readxml.SnakeCase(f.Name)+" = "+n)
@@ -567,7 +587,7 @@ func (gen *tableGen) addSelectEntries(entries map[string]*selectEntry, cols []fi
 				Where:   strings.Join(where, " AND "),
 				Columns: cmp.Or(strings.Join(columns, " | "), "0"),
 			}
-			e.StepType, e.PartitionArgs = e.Type, gen.partitionEqual(eq)
+			e.StepType, e.PartitionArgs = e.Type, gen.partitionEqual(eq, names)
 			if gen.needsPartitionRange(eq) {
 				e.Between, e.StepType = true, e.Type+gen.Partition.MethodName+"Between"
 			}
@@ -600,16 +620,13 @@ func (gen *tableGen) needsPartitionRange(eq []field) bool {
 }
 
 // partitionEqual 是等值列 eq 里有分区列时给 CheckPartitionRange 的参数（两头都是这一列的值），没有时为空。
-func (gen *tableGen) partitionEqual(eq []field) string {
+// args 是 eq 各列的参数名。
+func (gen *tableGen) partitionEqual(eq []field, args []string) string {
 	if gen.Partition == nil || gen.needsPartitionRange(eq) {
 		return ""
 	}
-	return gen.Partition.Name + ", " + gen.Partition.Name
-}
-
-// partitionRange 是 ListByXxx 上分区列范围的两个参数名：createdAtFrom, createdAtTo。
-func (gen *tableGen) partitionRange() [2]string {
-	return [2]string{gen.Partition.Name + "From", gen.Partition.Name + "To"}
+	arg := args[slices.IndexFunc(eq, func(f field) bool { return f.Name == gen.Partition.Name })]
+	return arg + ", " + arg
 }
 
 // dirtyBit 是列给 CheckPredicate 的 dirty 位；主键不能改、分区表插入后不能改，是 0。

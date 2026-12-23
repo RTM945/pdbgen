@@ -35,6 +35,12 @@ CGO_ENABLED=1 PDBGEN_REQUIRE_DB=1 go test -race ./...
 # 往返次数和网络延迟的影响（TCP 代理加延迟）：-bench RTT；并发：-bench Requests
 # 基准（连库）：数字记在 design.md 1.2，改了 Procedure / flush / 日志的路径要重跑并更新
 go test ./dbpool ./internal/example/ptable -run '^$' -bench . -benchmem
+
+# 平时的 go test 只跑很短的随机测试。改了事务、身份表、脏标记之后多跑一会儿模型测试（失败时用 PDBGEN_MODEL_SEED 复现），
+# 改了模板或校验之后跑 fuzz；长跑带故障注入，时长自己定
+PDBGEN_REQUIRE_DB=1 PDBGEN_MODEL_TIME=60s go test ./dbpool -run TestEntityModel
+go test ./gen/bean -run '^$' -fuzz '^FuzzGenerate$' -fuzztime 60s -fuzzminimizetime 20x    # 还有 ./gen/ddl FuzzGenerateDDL、./readxml FuzzParseSchema
+PDBGEN_REQUIRE_DB=1 PDBGEN_SOAK=1h go test ./dbpool -run TestSoak -timeout 0 -v
 ```
 
 两个生成器的 `-schema` 默认值是 `./pdb.xml`。`genOutput` 相对 pdb.xml 所在的目录，在哪个目录下运行都一样。不提交编出来的生成器（`.gitignore` 忽略 `*.exe`）：用 pdbgen 的项目在自己的 go.mod 里登记成工具，版本跟着 go.mod 走——`go get -tool pdbgen/gen/bean pdbgen/gen/ddl`，之后 `go tool bean -schema app/pdb.xml`、`go tool ddl -schema app/pdb.xml`。改了模板或运行时接口（`dbctx.Flusher` 等）要重新生成用到 pdbgen 的项目的 `ptable`，否则旧的生成代码编不过（go_pg_test 还在用它 `bin/` 下拷贝的旧 exe）。
@@ -97,7 +103,7 @@ pdb.xml ──readxml──┬─> gen/ddl  连库内省 → CREATE/ALTER DDL（
 `dbpool.Procedure(ctx, ProcedureOptions{Lock, Timeout}, fn)` 是事务的唯一入口（`WithTx` 是不加锁的简写）：拒绝嵌套 → 取当前连接池（没打开返回 `ErrNotOpen`）→ 加预算（`context.WithTimeoutCause(..., ErrTimeout)`）→ `BEGIN ISOLATION LEVEL READ COMMITTED`、配了的 `SET LOCAL` 超时、拿咨询锁一次往返发出（`DB.begin`，[dbpool/sqltx.go](dbpool/sqltx.go)）→ 创建事务放进 ctx → 执行 `fn` → flush → COMMIT，提交成功后执行 AfterCommit。结构和 goxdb 的 `once()` 相同：正常路径在函数体里走完，`ended` 置位；defer 只处理没走到结尾的情况（abort、panic、`runtime.Goexit`），一律回滚（恢复内存 → ROLLBACK → AfterRollback）。`d.failed` 给没提交的结果计数，并给预算到期造成的错误套上 `ErrTimeout`。
 
 - `statement_timeout` / `idle_in_transaction_session_timeout` / `lock_timeout` 拼进 BEGIN（不带参数的 Exec 走简单协议，多条语句一次往返），所有事务都生效。隔离级别也写明在 BEGIN 里，不用库的默认值、不做成配置：等到咨询锁之后要读到前一个持有者提交的数据，靠的就是 READ COMMITTED（`TestLockWaitReadsCommitted` 守着）。
-- `transactionTimeoutMs` 是客户端预算，同时管 `Procedure` 和 `dbpool.Query` 回调，超过返回 `ErrTimeout`（调用方自己取消、到期时不带它，见 `overBudget`）。预算是协作式的：不打断回调，回调返回后、COMMIT 前看 `ctx.Err()`，到期就回滚。ctx 到期时 pgx 关掉连接，并在后台发 CancelRequest 让服务端的语句停下（`TestTimeoutCancelsServerStatement` 守着），但不保证送达，兜底靠 `statement_timeout`；`Query` 没有事务，兜底要用角色级 `statement_timeout`。`serverTransactionTimeoutMs`（PG 17+，默认 0 不下发）把 `transaction_timeout` 也拼进 BEGIN 给服务端兜底，超时是断开会话，所以必须大于 `transactionTimeoutMs`（`poolConfig` 校验）。COMMIT 用 `context.WithoutCancel(ctx)`：一旦发出去就必须等到结果，避免"不知道到底提交没有"导致重试重复发放；但最多等 `commitTimeoutMs`（默认 30s），等不到返回 `ErrCommitUnknown`，不回滚内存也不跑钩子。PostgreSQL 明确报 `ERROR`、或者 COMMIT 没发出去的，按回滚处理（`notCommitted`）。
+- `transactionTimeoutMs` 是客户端预算，同时管 `Procedure` 和 `dbpool.Query` 回调，超过返回 `ErrTimeout`（调用方自己取消、到期时不带它，见 `overBudget`）。预算是协作式的：不打断回调，回调返回后、COMMIT 前看 `ctx.Err()`，到期就回滚。ctx 到期时 pgx 关掉连接，并在后台发 CancelRequest 让服务端的语句停下（`TestTimeoutCancelsServerStatement` 守着），但不保证送达，兜底靠 `statement_timeout`；`Query` 没有事务，兜底要用角色级 `statement_timeout`。`serverTransactionTimeoutMs`（PG 17+，默认 0 不下发）把 `transaction_timeout` 也拼进 BEGIN 给服务端兜底，超时是断开会话，所以必须大于 `transactionTimeoutMs`（`poolConfig` 校验）。COMMIT 用 `context.WithoutCancel(ctx)`：一旦发出去就必须等到结果，避免"不知道到底提交没有"导致重试重复发放；但最多等 `commitTimeoutMs`（默认 30s），等不到返回 `ErrCommitUnknown`，不回滚内存也不跑钩子。PostgreSQL 明确报 `ERROR`、或者发之前连接就断了的，按回滚处理（`notCommitted`）；不要用 `pgconn.SafeToRetry` 判断，发出去之后断开它也是 true（`TestCommitResponseLost` 守着）。
 - 事务由自己的 `sqlTx` 管，不用 `pgx.Tx`：`BeginTx` 不返回语句的结果，拿不到 try 锁的结果。`Commit` / `Rollback` 都把连接还回池，没能结束事务的当场断开（`release`）；`TestBeginFailures`、`TestPoolSizes` 守着。它顺便数逻辑交互次数（`Stats.DBCalls`），往返次数由 `TestRoundTrips` 用 TCP 代理核对：改了事务的步骤要跑它。业务查询不能和拿锁写进同一条语句（CTE 的快照在等锁之前就定了，会读到旧值）。
 - 锁用 `ProcedureOptions.Lock` 指定：`TryAdvisoryLock(key)` / `TryAdvisoryLock2(ns, id)` 拿不到返回 `ErrAdvisoryLockNotAcquired`；`AdvisoryLock(key)` / `AdvisoryLock2(ns, id)` 会阻塞等待（受 `lock_timeout` 限制，等超时同样返回 `ErrAdvisoryLockNotAcquired`）。try 锁失败是正常的"玩家忙"信号，业务直接返回稍后再试，不要在请求内退避重试；框架也不自动重试。key 的语义框架不关心，bigint 形式约定只给 uid 用。
 - 这套锁是用来替代 `SELECT ... FOR UPDATE` 做玩家级串行的（README 有说明：玩家请求用 try 版，GM/RPC 写请求用阻塞版，只读请求走非事务的 `Query`）。
@@ -123,3 +129,5 @@ pdb.xml ──readxml──┬─> gen/ddl  连库内省 → CREATE/ALTER DDL（
 ## 参考实现
 
 [internal/example/logic/redenvelope/red_envelope.go](internal/example/logic/redenvelope/red_envelope.go) 展示了推荐的业务写法：业务结构体内嵌 `*ptable.Xxx` 加一个 `readonly` 标志，`Get` 调 `GetByXxx`（事务里、Query 里都行），查不到时构造新实体并 `Insert`，之后所有修改只调 `SetXxx`；校验放在最前面，失败就返回错误让整个 Procedure 回滚。它有不连库的单元测试（跨天刷新、次数上限），业务逻辑可以照这个样子用 `NewXxx()` 建的对象测。
+
+[internal/example/purchase/](internal/example/purchase/purchase.go) 是幂等购买：重复请求、结果未知（`ErrCommitUnknown`）时怎么重试不重复扣钱。它有自己的 `pdb.xml` 和 schema（测试自己建、自己删），改了模板也要重新生成：`go run ./gen/bean -schema ./internal/example/purchase/pdb.xml`。

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -292,11 +293,20 @@ func (d *DB) Query(ctx context.Context, fn func(context.Context) error) (err err
 		} else if err == nil {
 			err = ctx.Err() // 回调没理会到期、取消：和 Procedure 一样不算成功
 		}
-		if overBudget(ctx, err) {
+		if err = interrupted(ctx, err); overBudget(ctx, err) {
 			err = fmt.Errorf("%w: %w", ErrTimeout, err)
 		}
 	}()
 	return fn(dbctx.WithQuerier(ctx, d.name, pool))
+}
+
+// interrupted 给取消、到期造成的网络超时补上 ctx 的错误，调用方才认得出来：正在往网络上写时被打断，
+// pgx 只返回 "i/o timeout"（正在读时它自己会换成 ctx 的错误）。
+func interrupted(ctx context.Context, err error) error {
+	if netErr, ok := errors.AsType[net.Error](err); ok && netErr.Timeout() && ctx.Err() != nil && !errors.Is(err, ctx.Err()) {
+		return fmt.Errorf("%w: %w", ctx.Err(), err)
+	}
+	return err
 }
 
 // overBudget 报告 err 是不是这次 Procedure / Query 自己的预算到期造成的，

@@ -67,7 +67,7 @@ err = logDB.WithTx(ctx, func(ctx context.Context) error {
 })
 ```
 
-更完整的业务写法见 [internal/example/logic/redenvelope](internal/example/logic/redenvelope/red_envelope.go)。
+更完整的业务写法见 [internal/example/logic/redenvelope](internal/example/logic/redenvelope/red_envelope.go)；充值、购买这类重试不能重复生效的请求，见 [internal/example/purchase](internal/example/purchase/purchase.go)。
 
 ## pdb.xml
 

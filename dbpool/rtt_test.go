@@ -4,66 +4,16 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
-	"net"
 	"net/url"
-	"runtime"
-	"sync/atomic"
 	"testing"
 	"time"
 
 	"pdbgen/internal/example/ptable"
+	"pdbgen/internal/pgproxy"
 )
 
-// slowLink 是测试用的 TCP 代理：把 PostgreSQL 的回应推迟 rtt 再交给客户端，模拟应用和数据库之间的网络；
-// 同时数真实的往返次数，和框架自己数的逻辑交互次数对照。延迟只加在一个方向，因为 time.Sleep 有
-// 最多 1ms 的误差，两个方向各睡一次误差就翻倍。实际生效的延迟看 BenchmarkRTT 的 SELECT1。
-type slowLink struct {
-	rtt   time.Duration
-	turns atomic.Int64 // 客户端收到过回应之后又发数据的次数。边发边收的大 Batch 会多数几次
-}
-
-type chunk struct {
-	at   time.Time
-	data []byte
-}
-
-func (l *slowLink) pipe(dst, src net.Conn, delay time.Duration, onRead func()) {
-	queue := make(chan chunk, 1024)
-	go func() {
-		defer close(queue)
-		for {
-			buf := make([]byte, 32<<10)
-			n, err := src.Read(buf)
-			if n > 0 {
-				onRead()
-				queue <- chunk{time.Now().Add(delay), buf[:n]}
-			}
-			if err != nil {
-				return
-			}
-		}
-	}()
-	for c := range queue {
-		if delay >= time.Millisecond {
-			time.Sleep(time.Until(c.at))
-		}
-		for time.Now().Before(c.at) { // 不到 1ms 的延迟 Sleep 睡不准，空转等
-			runtime.Gosched()
-		}
-		if _, err := dst.Write(c.data); err != nil {
-			break
-		}
-	}
-	_ = dst.Close()
-	_ = src.Close()
-	_, _ = io.Copy(io.Discard, src)
-	for range queue {
-	}
-}
-
-// openSlow 把默认句柄换成经过代理的连接，结束时换回来。rtt 是 0 时直连，不经过代理（不数往返次数）。
-func openSlow(tb testing.TB, rtt time.Duration, change func(*Config)) *slowLink {
+// openSlow 把默认句柄换成经过代理的连接，结束时换回来。rtt 是 0 时直连，不经过代理（不数往返次数）。实际生效的延迟看 BenchmarkRTT 的 SELECT1。
+func openSlow(tb testing.TB, rtt time.Duration, change func(*Config)) *pgproxy.Proxy {
 	tb.Helper()
 	if testInitErr != nil {
 		tb.Skip(testInitErr)
@@ -72,38 +22,12 @@ func openSlow(tb testing.TB, rtt time.Duration, change func(*Config)) *slowLink 
 	if err != nil {
 		tb.Fatal(err)
 	}
-	target := u.Host
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		tb.Fatal(err)
-	}
-	l := &slowLink{rtt: rtt}
-	go func() {
-		for {
-			client, err := ln.Accept()
-			if err != nil {
-				return
-			}
-			server, err := net.Dial("tcp", target)
-			if err != nil {
-				_ = client.Close()
-				continue
-			}
-			var replied atomic.Bool // 两个方向的 goroutine 都访问
-			replied.Store(true)
-			go l.pipe(server, client, 0, func() {
-				if replied.Swap(false) {
-					l.turns.Add(1)
-				}
-			})
-			go l.pipe(client, server, l.rtt, func() { replied.Store(true) })
-		}
-	}()
+	link := pgproxy.Start(tb, u.Host, rtt)
 
 	cfg := SchemaConfig(testSchema)
 	cfg.ShowSQL, cfg.MinConns, cfg.MaxConns = false, 0, 50
 	if rtt > 0 {
-		u.Host = ln.Addr().String()
+		u.Host = link.Addr
 		cfg.URL = u.String()
 	}
 	if change != nil {
@@ -115,12 +39,11 @@ func openSlow(tb testing.TB, rtt time.Duration, change func(*Config)) *slowLink 
 	}
 	tb.Cleanup(func() {
 		Close()
-		_ = ln.Close()
 		if err := Init(context.Background(), testSchema); err != nil {
 			tb.Error(err)
 		}
 	})
-	return l
+	return link
 }
 
 var errUndo = errors.New("undo") // 场景结束时回滚，不留数据
@@ -133,7 +56,7 @@ type rttScene struct {
 	want  error
 	fn    func(ctx context.Context, uid int64, ids []int64)
 
-	// bigBatch：一个 Batch 大到要边发边收，代理数到的收发轮次（slowLink.turns）可能比 calls 多。逻辑次数照样要对。
+	// bigBatch：一个 Batch 大到要边发边收，代理数到的收发轮次（pgproxy.Proxy.Turns）可能比 calls 多。逻辑次数照样要对。
 	bigBatch bool
 }
 
@@ -277,7 +200,7 @@ func BenchmarkRTT(b *testing.B) {
 			})
 			for _, s := range rttScenes() {
 				b.Run(s.name, func(b *testing.B) {
-					before := link.turns.Load()
+					before := link.Turns.Load()
 					b.ReportAllocs()
 					for b.Loop() {
 						if err := s.run(b.Context(), uid, ids); err != nil {
@@ -285,7 +208,7 @@ func BenchmarkRTT(b *testing.B) {
 						}
 					}
 					if rtt > 0 {
-						b.ReportMetric(float64(link.turns.Load()-before)/float64(b.N), "rt/op")
+						b.ReportMetric(float64(link.Turns.Load()-before)/float64(b.N), "rt/op")
 					}
 				})
 			}

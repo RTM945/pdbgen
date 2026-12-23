@@ -195,14 +195,14 @@ func scan{{ .TypeName }}(s dbctx.Scanner) (*{{ .TypeName }}, error) {
 {{- template "selects" . }}
 // ListBy{{ .PK.MethodName }}s 按一组主键查，按主键从小到大返回，只花一次往返。重复的主键只算一个，没有的、本事务里删除了的
 // 不在结果里。和 GetBy{{ .PK.MethodName }} 一样先查缓存，本事务里读过的行不再查库；全都读过、或者一个主键都没给时不访问数据库。
-func (t {{ .ReceiverName }}) ListBy{{ .PK.MethodName }}s(ctx context.Context, {{ .PK.Name }}s []int64) []*{{ .TypeName }} {
+func (t {{ .ReceiverName }}) ListBy{{ .PK.MethodName }}s(ctx context.Context, {{ .PKsParam }} []int64) []*{{ .TypeName }} {
 	const query = "SELECT " + selectColumns{{ .TypeName }} + " FROM {{ .SQLTable }} WHERE {{ .PK.Column }} = ANY($1)"
-	return dbctx.QueryByIDs(ctx, dbctx.ReaderFromCtx(ctx, DBName), "{{ .TableName }}", query, scan{{ .TypeName }}, {{ .PK.Name }}s)
+	return dbctx.QueryByIDs(ctx, dbctx.ReaderFromCtx(ctx, DBName), "{{ .TableName }}", query, scan{{ .TypeName }}, {{ .PKsParam }})
 }
 
 // DeleteBy{{ .PK.MethodName }} 按主键标记删除，提交前 flush 成 DELETE；找不到返回 false。
-func (t {{ .ReceiverName }}) DeleteBy{{ .PK.MethodName }}(ctx context.Context, {{ .PK.Name }} int64) bool {
-	o := t.GetBy{{ .PK.MethodName }}(ctx, {{ .PK.Name }})
+func (t {{ .ReceiverName }}) DeleteBy{{ .PK.MethodName }}(ctx context.Context, {{ .PKParam }} int64) bool {
+	o := t.GetBy{{ .PK.MethodName }}(ctx, {{ .PKParam }})
 	if o == nil {
 		return false
 	}

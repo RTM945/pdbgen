@@ -273,7 +273,7 @@ b.SetTotal(42)
 - `dbpool.Query` 没有事务，`SET LOCAL` 管不到。预算到期时同样靠 CancelRequest 停下服务端的语句；要兜底，用角色级设置 `ALTER ROLE app SET statement_timeout = '5s'`（经过 pgBouncer 事务池也生效；放在连接参数里会被 pgBouncer 拒绝）。PG 17+ 也可以在角色上设 `transaction_timeout`，它同样管自动提交的单条语句；事务里的 `SET LOCAL` 会覆盖它。
 - **不写 `transactionTimeoutMs` 时，等池里的连接没有上限**：连接被占满时请求一直排队，直到调用方自己的 ctx 到期。线上要写。
 - **预算是协作式的**：框架不会打断 `fn`。`fn` 返回后、flush 后各看一次 ctx，到期或者取消了就回滚，不发 COMMIT；`dbpool.Query` 的回调返回后同样看一次。`fn` 自己返回了错误时，返回的是它的错误。
-- **COMMIT 报错时分两种**。确定没有提交，按回滚处理（恢复内存、执行 AfterRollback、返回原错误）：事务之前已经出错，COMMIT 被当成 ROLLBACK；PostgreSQL 在 COMMIT 时报 `ERROR`（延迟约束 23503 / 23505、延迟触发器、串行化失败 40001）；连接早就断了，COMMIT 没有发出去。其余都是 `ErrCommitUnknown`，包括 `FATAL`，SQLSTATE `08007`、`40003`（这两个的意思就是"结果未知"），以及 pgBouncer 自己报的错（它不带 PostgreSQL 的 `V` 字段，说明不了事务的结果）。
+- **COMMIT 报错时分两种**。确定没有提交，按回滚处理（恢复内存、执行 AfterRollback、返回原错误）：事务之前已经出错，COMMIT 被当成 ROLLBACK；PostgreSQL 在 COMMIT 时报 `ERROR`（延迟约束 23503 / 23505、延迟触发器、串行化失败 40001）；发 COMMIT 之前连接就已经断了，没有发出去。其余都是 `ErrCommitUnknown`，包括 `FATAL`，SQLSTATE `08007`、`40003`（这两个的意思就是"结果未知"），以及 pgBouncer 自己报的错（它不带 PostgreSQL 的 `V` 字段，说明不了事务的结果）。有没有发出去是框架发之前自己看连接的状态，不用 `pgconn.SafeToRetry`：等结果时连接断开，pgx 报的也是 `conn closed`、也说可以放心重试，这时数据库可能已经提交了（`TestCommitResponseLost`）。
 - `COMMIT` 一旦发出，就不受预算和调用方取消的影响：要等到结果，避免"客户端不知道提交成功没有"导致重试重复发放。但最多等 `commitTimeoutMs`（`Config.CommitTimeout`，默认 30s）：网络半断时 pgx 会一直等到 TCP 超时（Linux 默认十几分钟），请求和连接都挂在那里。等不到结果（超时或连接断开）返回 `ErrCommitUnknown`：可能提交了也可能没有，内存对象不回滚，两种钩子都不执行。ROLLBACK 同样最多等这么久，等不到就关掉连接，由服务端回滚。
 - 咨询锁是**替代 `SELECT ... FOR UPDATE` 的行级串行手段**，在事务开头获取（见 3.1）。玩家请求用 try 版，GM/RPC 写请求用阻塞版（README）。单 bigint 和双 int32 是两个互不重叠的 key 空间。
 
@@ -377,8 +377,8 @@ Procedure(ctx, ProcedureOptions{Lock: AdvisoryLock2(ns, id)}, fn)      // 双 in
 | `ListByIds(ctx, ids)` | 按一组主键查，一次往返，按主键从小到大返回；重复的只算一个，没有的、本事务里删除了的不在结果里。和 `GetById` 一样先查身份表，只查本事务还没读过的 |
 | `DeleteById` | 先 `GetById`（缓存优先），找不到返回 false；找到后标记删除 |
 | `GetByYyy` | **unique 索引**查询（`index unique="true"`） |
-| `ListByYyy` | **非 unique 索引**查询，返回 `[]*Xxx` |
-| `ListByYyys(ctx, …, 一组值)` | 索引写了 `batch="true"` 时另外生成，最后一列给一组值（`= ANY`），一次往返：`uid,confId` 是 `ListByUidConfIds(ctx, uid, confIds)`。空切片不访问数据库；顺序不定；其他规则和 `ListByYyy` 相同（每次都查库，2.2、2.3 的检查照做）。参数名是最后一列加 `s`，和前面的列重名时接着加：`tags,tag` 是 `ListByTagsTags(ctx, tags, tagss)`。前面的列叫 `len` 或 `nil` 时 genbean 报错：生成的代码要用这两个名字 |
+| `ListByYyy` | **非 unique 索引**查询，返回 `[]*Xxx`。查询的参数名就是列名，和函数体里用的名字（如 `scanMail`、`len`）重名时加 `s` |
+| `ListByYyys(ctx, …, 一组值)` | 索引写了 `batch="true"` 时另外生成，最后一列给一组值（`= ANY`），一次往返：`uid,confId` 是 `ListByUidConfIds(ctx, uid, confIds)`。空切片不访问数据库；顺序不定；其他规则和 `ListByYyy` 相同（每次都查库，2.2、2.3 的检查照做）。参数名是最后一列加 `s`：`tags,tag` 是 `ListByTagsTags(ctx, tags, tagss)`，因为 `tags` 已经有了 |
 | `List<Method>`，unique 时 `Get<Method>` | **部分索引**查询（`index where="..." method="..."`），参数是 `variable` 里的列，条件常量写死在 SQL 里 |
 | `Select` / `SelectBy<等值列>` | 范围、排序、LIMIT 查询的入口（Select 链），按主键和普通索引的前缀生成，见下文 |
 | `GetAll` | 全表，返回 `[]*Xxx`。不分页：事务里的 `GetAll` 会把每一行都登记进身份表、拍一份快照，只用在小表上（配置、全服邮件），大表用索引查询 |
@@ -529,6 +529,17 @@ ptable.ChatMessageTable.SelectByUidNpcId(ctx, uid, npcId).CreatedAtBetween(from,
 - **Procedure 与 Transaction 的职责划分与命名**：[design-procedure-transaction.md](design-procedure-transaction.md)（提案，Phase 1-5 已实施）。实施时并入本文正文，并在变更记录里留痕。
 
 ## 7. 变更记录
+
+### 2026-12-23 等 COMMIT 结果时连接断开不再当成没有提交；参数名不再盖住生成代码自己的名字
+
+过程见 [tasks/2026-12-23-maturity-assessment.md](tasks/2026-12-23-maturity-assessment.md) 和 [tasks/2026-12-23-final-fixes.md](tasks/2026-12-23-final-fixes.md)。
+
+- **运行时**：COMMIT 发出去之后连接断开，返回 `ErrCommitUnknown`。以前网络直接断开（没有收到 PostgreSQL 的 FATAL）时当成确定没有提交：恢复内存、执行 AfterRollback，而数据库可能已经提交了，调用方照着重做就会重复发放。
+- **运行时**：正在往网络上写时预算到期、调用方取消，返回的错误带上 `ErrTimeout` / `context.Canceled`。以前是一个 `i/o timeout`，认不出来，也没有计入 `TimedOut`。
+- **生成代码**：查询参数和生成代码自己的名字、别的参数重名时接着加 `s`，以前生成出来编不过或者报错。能编过的生成代码不变。
+- **测试**：实体生命周期的随机测试、生成器的 fuzz、幂等购买的示例、混合负载的基准、长跑入口。
+- **升级**：更新 pdbgen 即可，不用重新生成代码，没有数据库迁移。
+
 
 ### 2026-12-23 第三轮审查：隔离级别写明、批量查询的参数重名、两处测试误判
 
