@@ -147,38 +147,38 @@ func ParseWhere(bean *Bean, primaryKey, where string) ([]Condition, error) {
 		name, value, ok := strings.Cut(part, "=")
 		name, value = strings.TrimSpace(name), strings.TrimSpace(value)
 		if !ok || name == "" || value == "" {
-			return nil, fmt.Errorf("where %q: %q 不是 变量=常量", where, part)
+			return nil, fmt.Errorf("where %q: %q is not in the form variable=constant", where, part)
 		}
 		typ, ok := types[name]
 		switch {
 		case !ok:
-			return nil, fmt.Errorf("where %q: 变量 %q 不在 bean 里", where, name)
+			return nil, fmt.Errorf("where %q: variable %q is not in the bean", where, name)
 		case name == primaryKey:
-			return nil, fmt.Errorf("where %q: 不能用主键 %q", where, name)
+			return nil, fmt.Errorf("where %q: the primary key %q cannot be used", where, name)
 		case seen[name]:
-			return nil, fmt.Errorf("where %q: 变量 %q 重复", where, name)
+			return nil, fmt.Errorf("where %q: duplicate variable %q", where, name)
 		}
 		seen[name] = true
 		c := Condition{Variable: name, Column: SnakeCase(name)}
 		switch {
 		case typ == "bool":
 			if value != "true" && value != "false" {
-				return nil, fmt.Errorf("where %q: bool 变量 %q 只能等于 true 或 false", where, name)
+				return nil, fmt.Errorf("where %q: bool variable %q must be true or false", where, name)
 			}
 			c.Value, c.Bool = value, true
 		case intBits[typ] > 0:
 			n, err := strconv.ParseInt(value, 10, intBits[typ])
 			if err != nil {
-				return nil, fmt.Errorf("where %q: %q 不是 %s 范围内的整数", where, value, typ)
+				return nil, fmt.Errorf("where %q: %q is not an integer in the range of %s", where, value, typ)
 			}
 			c.Value = strconv.FormatInt(n, 10)
 		default:
-			return nil, fmt.Errorf("where %q: 变量 %q 是 %s，只支持 bool 和整数", where, name, typ)
+			return nil, fmt.Errorf("where %q: variable %q is %s; only bool and integer types are supported", where, name, typ)
 		}
 		conds = append(conds, c)
 	}
 	if len(conds) == 0 {
-		return nil, fmt.Errorf("where 为空")
+		return nil, fmt.Errorf("where is empty")
 	}
 	return conds, nil
 }

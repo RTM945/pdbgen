@@ -114,7 +114,7 @@ func InTransaction(ctx context.Context) bool {
 func mustTransaction(ctx context.Context, what string) Transaction {
 	txn, ok := TransactionFromCtxOptional(ctx)
 	if !ok {
-		panic("pdbgen: " + what + " 只能在 dbpool.Procedure 里调用")
+		panic("pdbgen: " + what + " can only be called inside dbpool.Procedure")
 	}
 	return txn
 }
@@ -125,7 +125,7 @@ func mustTransaction(ctx context.Context, what string) Transaction {
 func SQLTxFromCtx(ctx context.Context, db string) SQLTx {
 	txn := mustTransaction(ctx, "GetByXxx / ListByXxx / GetAll / Insert")
 	if txn.DBName() != db {
-		panicWrongDB("事务", txn.DBName(), db)
+		panicWrongDB("transaction", txn.DBName(), db)
 	}
 	return txn.SQLTx()
 }
@@ -147,22 +147,22 @@ func WithQuerier(ctx context.Context, db string, q Querier) context.Context {
 func ReaderFromCtx(ctx context.Context, db string) Querier {
 	if txn, ok := TransactionFromCtxOptional(ctx); ok {
 		if txn.DBName() != db {
-			panicWrongDB("事务", txn.DBName(), db)
+			panicWrongDB("transaction", txn.DBName(), db)
 		}
 		return txn.SQLTx()
 	}
 	q, ok := ctx.Value(querierKey{}).(querier)
 	if !ok {
-		panic("pdbgen: 查询只能在 dbpool.Procedure 或 dbpool.Query 里调用")
+		panic("pdbgen: queries can only be called inside dbpool.Procedure or dbpool.Query")
 	}
 	if q.db != db {
-		panicWrongDB("查询", q.db, db)
+		panicWrongDB("query", q.db, db)
 	}
 	return q.q
 }
 
 func panicWrongDB(what, opened, want string) {
-	panic(fmt.Sprintf("pdbgen: ctx 里的%s开在库 %q 上，要操作的表在库 %q：用那个库的句柄开事务或查询", what, opened, want))
+	panic(fmt.Sprintf("pdbgen: the %s in ctx is on database %q, but the table is in database %q; start it from the dbpool.DB of that database", what, opened, want))
 }
 
 // AfterCommit 注册 COMMIT 明确成功后执行的任务（发包、RPC、事件等外部副作用）。
@@ -304,8 +304,8 @@ func CheckPredicate(ctx context.Context, table string, columns uint64) {
 	for _, rec := range txn.Records() {
 		if rec.TableName() == table && rec.DirtyColumns()&columns != 0 {
 			panic(fmt.Sprintf(
-				"pdbgen: %s id=%d 在本事务里改了查询条件用到的列、还没落库，不能再按这些列查 %s"+
-					"（SELECT 按库里的旧值过滤，结果会多行或漏行）；请把查询挪到修改之前",
+				"pdbgen: %s id=%d has unsaved changes to columns used by this query of %s; "+
+					"the database still has the old values, so the result could be wrong. Run the query before the change",
 				table, rec.Identity(), table,
 			))
 		}
@@ -315,8 +315,8 @@ func CheckPredicate(ctx context.Context, table string, columns uint64) {
 // PanicDetached 是生成代码 SetXxx / Delete 的守卫，实体已经脱离事务时调用。
 func PanicDetached(rec Flusher) {
 	panic(fmt.Sprintf(
-		"pdbgen: %s id=%d 已脱离事务（在事务外查出来的，或者所属事务已经结束），改了也不会落库；"+
-			"请在 dbpool.Procedure 里用 GetByXxx 重新查询后再改",
+		"pdbgen: %s id=%d is not in a transaction (it was read outside one, or its transaction has ended), so changes would not be saved. "+
+			"Read it again with GetByXxx inside dbpool.Procedure, then change it",
 		rec.TableName(), rec.Identity(),
 	))
 }
@@ -325,10 +325,9 @@ func PanicDetached(rec Flusher) {
 func PanicForeign(rec Owned) {
 	col, key := rec.LockKey()
 	panic(fmt.Sprintf(
-		"pdbgen: %s id=%d 由 %s=%d 的锁保护，当前事务没有持有这把锁，不能改它："+
-			"和持锁的请求并发时，后提交的 UPDATE 会覆盖先提交的（丢更新）。"+
-			"请在持有这把锁的 Procedure 里改（ProcedureOptions{Lock: dbpool.AdvisoryLock(%d)}，"+
-			"同时改几个玩家的就把几个 key 都写上）",
+		"pdbgen: %s id=%d is protected by the lock %s=%d, but this transaction does not hold that lock. "+
+			"Changing the row could overwrite an update made by the lock holder. "+
+			"Change it in a Procedure that holds the lock: ProcedureOptions{Lock: dbpool.AdvisoryLock(%d)}",
 		rec.TableName(), rec.Identity(), col, key, key,
 	))
 }

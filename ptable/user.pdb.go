@@ -251,7 +251,7 @@ func (t user) GetAll(ctx context.Context) []*User {
 // Insert 插入一个 NewUser() 创建的新对象，主键由数据库生成并回填。
 func (t user) Insert(ctx context.Context, o *User) {
 	if o.loaded {
-		panic("pdbgen: user: Insert 只接受 NewUser() 创建、还没插入过的对象")
+		panic("pdbgen: user: Insert only accepts a new object from NewUser() that has not been inserted yet")
 	}
 	tx := dbctx.SQLTxFromCtx(ctx, DBName)
 	dbctx.GetOrAddCachedRecord(ctx, o) // 主键还是 0：只登记快照，回滚时恢复成插入前的样子

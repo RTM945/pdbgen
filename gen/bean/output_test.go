@@ -36,7 +36,7 @@ func TestPtableIsUpToDate(t *testing.T) {
 	for name, want := range files {
 		got, err := os.ReadFile(filepath.Join(dir, name))
 		if err != nil || !bytes.Equal(got, want) {
-			t.Errorf("%s 不是最新的（err=%v），重新生成：go run ./gen/bean -schema ./pdb.xml", name, err)
+			t.Errorf("%s 不是最新的（err=%v），重新生成：go run ./gen/bean -schema %s", name, err, strings.TrimPrefix(schemaFile, "../../"))
 		}
 	}
 	stale, err := staleFiles(dir, files)
@@ -68,10 +68,10 @@ func TestGenerateAllReportsLines(t *testing.T) {
 		t.Fatal("应该报错")
 	}
 	for _, want := range []string{
-		`pdb.xml:10: table "Bad": 表名只能用小写字母`,
-		`pdb.xml:4: table "a": 列名 "type" 是 Go 关键字`,
-		`pdb.xml:8: table "a": 索引 (missing) 里的列 "missing" 不在 bean 里`,
-		`pdb.xml:13: table "item": bean "Nope" 没有定义`,
+		`pdb.xml:10: table "Bad": the table name may only use lowercase letters`,
+		`pdb.xml:4: table "a": column name "type" is a Go keyword`,
+		`pdb.xml:8: table "a": index (missing): column "missing" is not in the bean`,
+		`pdb.xml:13: table "item": bean "Nope" is not defined`,
 	} {
 		if !strings.Contains(err.Error(), want) {
 			t.Errorf("错误里应该有 %q，实际:\n%v", want, err)

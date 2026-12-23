@@ -395,7 +395,7 @@ func (t mail) GetAll(ctx context.Context) []*Mail {
 // Insert 插入一个 NewMail() 创建的新对象，主键由数据库生成并回填。
 func (t mail) Insert(ctx context.Context, o *Mail) {
 	if o.loaded {
-		panic("pdbgen: user_mail: Insert 只接受 NewMail() 创建、还没插入过的对象")
+		panic("pdbgen: user_mail: Insert only accepts a new object from NewMail() that has not been inserted yet")
 	}
 	tx := dbctx.SQLTxFromCtx(ctx, DBName)
 	dbctx.GetOrAddCachedRecord(ctx, o) // 主键还是 0：只登记快照，回滚时恢复成插入前的样子

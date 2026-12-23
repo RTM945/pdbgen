@@ -34,7 +34,7 @@ func TestSecondHandle(t *testing.T) {
 		t.Fatalf("新句柄的查询: %v", err)
 	}
 
-	const want = `开在库 "other" 上，要操作的表在库 ""`
+	const want = `in ctx is on database "other", but the table is in database ""`
 	if got := catchPanic(t, func() {
 		_ = other.WithTx(t.Context(), func(ctx context.Context) error {
 			ptable.UserMailTable.GetById(ctx, 1)

@@ -106,6 +106,7 @@ pdb.xml ──readxml──┬─> gen/ddl  连库内省 → CREATE/ALTER DDL（
 ## 约定
 
 - **atomic 只用在确实有无锁并发访问的地方**（同 goxdb）。现有的三处：`active`（每次 Procedure / Query 都读，只有 Open / Close 写）、`sqlLog`（`SetLogger` 随时写，每条日志都读）、`procedureCounters`（各个请求 goroutine 并发累加）。能由锁或单个 goroutine 保护的字段用普通字段：atomic 访问对 `-race` 不可见。新增 atomic 要在字段注释里写明谁在不持锁的情况下访问它。
+- **报错、panic、日志、命令行说明用简单的英文**，代码注释和文档用中文。
 - **打开之后的配置只读**：要换配置就 `Close` 再 `Open`，不要去改 `DB` 的字段。
 - 用 Go 1.27 的写法（写 Go 代码前先跑 modern-go-guidelines 的 `list`）。
 

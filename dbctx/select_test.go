@@ -113,13 +113,13 @@ func TestSelectBranches(t *testing.T) {
 // TestSelectMisuse 编译期查不出来的写错当场 panic：不认识的运算符（包括 =）、同一边给两次、Limit 不大于 0。
 func TestSelectMisuse(t *testing.T) {
 	for _, op := range []string{"=", "<>", "!=", "> ", "gt", ""} {
-		mustPanic(t, "运算符只能是", func() { byUid().Where(`"seq"`, 2, op, 1) })
-		mustPanic(t, "运算符只能是", func() { byUid().Where(`"seq"`, 2, ">", 1).And(op, 2) })
+		mustPanic(t, "must be >, >=, < or <=", func() { byUid().Where(`"seq"`, 2, op, 1) })
+		mustPanic(t, "must be >, >=, < or <=", func() { byUid().Where(`"seq"`, 2, ">", 1).And(op, 2) })
 	}
-	mustPanic(t, "已经有下界", func() { byUid().Where(`"seq"`, 2, ">", 1).And(">=", 2) })
-	mustPanic(t, "已经有上界", func() { byUid().Where(`"seq"`, 2, "<", 1).And("<=", 2) })
-	mustPanic(t, "n 必须大于 0", func() { byUid().OrderBy(`"seq"`, 2).Limit(0) })
-	mustPanic(t, "n 必须大于 0", func() { byUid().OrderBy(`"seq"`, 2).Desc().Limit(-1) })
+	mustPanic(t, "already has a lower bound", func() { byUid().Where(`"seq"`, 2, ">", 1).And(">=", 2) })
+	mustPanic(t, "already has an upper bound", func() { byUid().Where(`"seq"`, 2, "<", 1).And("<=", 2) })
+	mustPanic(t, "n must be greater than 0", func() { byUid().OrderBy(`"seq"`, 2).Limit(0) })
+	mustPanic(t, "n must be greater than 0", func() { byUid().OrderBy(`"seq"`, 2).Desc().Limit(-1) })
 }
 
 // TestCheckNoPendingDelete 同一张表有标记了删除、还没落库的行时 panic，其他情况放行。

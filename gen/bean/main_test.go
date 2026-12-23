@@ -159,44 +159,44 @@ func TestBuildTableGenRejects(t *testing.T) {
 			s := probeSchema([]readxml.Variable{str})
 			s.Beans[0].Variables[0].Type = "int32"
 			return s
-		}(), "必须是 int64"},
+		}(), "must be int64 with autoIncrement"},
 		{"非自增主键", func() *readxml.Schema {
 			s := probeSchema([]readxml.Variable{str})
 			s.Tables[0].PrimaryKey.AutoIncrement = false
 			return s
 		}(), `autoIncrement="true"`},
-		{"只有主键", probeSchema(nil), "至少要有一列"},
-		{"Go 关键字", probeSchema([]readxml.Variable{{Name: "type", Type: "int32"}}), "Go 关键字"},
-		{"内部字段", probeSchema([]readxml.Variable{{Name: "deleted", Type: "bool"}}), "内部名字冲突"},
-		{"和 Flusher 方法同名", probeSchema([]readxml.Variable{{Name: "tableName", Type: "string"}}), "内部名字冲突"},
-		{"查询方法的参数名", probeSchema([]readxml.Variable{{Name: "ctx", Type: "string"}}), "内部名字冲突"},
-		{"大写开头", probeSchema([]readxml.Variable{{Name: "Name", Type: "string"}}), "小写字母开头"},
-		{"不支持的类型", probeSchema([]readxml.Variable{{Name: "at", Type: "time.Time"}}), "不支持"},
+		{"只有主键", probeSchema(nil), "at least one column"},
+		{"Go 关键字", probeSchema([]readxml.Variable{{Name: "type", Type: "int32"}}), "is a Go keyword"},
+		{"内部字段", probeSchema([]readxml.Variable{{Name: "deleted", Type: "bool"}}), "is used inside the generated code"},
+		{"和 Flusher 方法同名", probeSchema([]readxml.Variable{{Name: "tableName", Type: "string"}}), "is used inside the generated code"},
+		{"查询方法的参数名", probeSchema([]readxml.Variable{{Name: "ctx", Type: "string"}}), "is used inside the generated code"},
+		{"大写开头", probeSchema([]readxml.Variable{{Name: "Name", Type: "string"}}), "starts with a lowercase letter"},
+		{"不支持的类型", probeSchema([]readxml.Variable{{Name: "at", Type: "time.Time"}}), "has unsupported type"},
 		{"重复索引", probeSchema([]readxml.Variable{str},
-			readxml.Index{Variable: "name"}, readxml.Index{Variable: "name", Unique: true}), "重复"},
-		{"和主键相同的索引", probeSchema([]readxml.Variable{str}, readxml.Index{Variable: "id", Unique: true}), "重复"},
+			readxml.Index{Variable: "name"}, readxml.Index{Variable: "name", Unique: true}), "repeats the primary key or another index"},
+		{"和主键相同的索引", probeSchema([]readxml.Variable{str}, readxml.Index{Variable: "id", Unique: true}), "repeats the primary key or another index"},
 		{"部分索引没有 method", probeSchema([]readxml.Variable{flag}, readxml.Index{Where: "on=true"}), "method"},
 		{"method 小写", probeSchema([]readxml.Variable{flag}, readxml.Index{Where: "on=true", Method: "on"}), "method"},
-		{"普通索引带 method", probeSchema([]readxml.Variable{str}, readxml.Index{Variable: "name", Method: "Name"}), "要配 where"},
+		{"普通索引带 method", probeSchema([]readxml.Variable{str}, readxml.Index{Variable: "name", Method: "Name"}), "only for partial indexes"},
 		{"没有 variable 的 unique 部分索引", probeSchema([]readxml.Variable{flag},
-			readxml.Index{Where: "on=true", Method: "On", Unique: true}), "不能 unique"},
-		{"条件用了主键", probeSchema([]readxml.Variable{flag}, readxml.Index{Where: "id=1", Method: "One"}), "主键"},
-		{"条件列不存在", probeSchema([]readxml.Variable{flag}, readxml.Index{Where: "off=true", Method: "Off"}), "不在 bean 里"},
-		{"条件列是字符串", probeSchema([]readxml.Variable{str}, readxml.Index{Where: "name=a", Method: "A"}), "只支持 bool 和整数"},
-		{"bool 常量写错", probeSchema([]readxml.Variable{flag}, readxml.Index{Where: "on=1", Method: "On"}), "true 或 false"},
+			readxml.Index{Where: "on=true", Method: "On", Unique: true}), "cannot be unique"},
+		{"条件用了主键", probeSchema([]readxml.Variable{flag}, readxml.Index{Where: "id=1", Method: "One"}), "cannot be used"},
+		{"条件列不存在", probeSchema([]readxml.Variable{flag}, readxml.Index{Where: "off=true", Method: "Off"}), "is not in the bean"},
+		{"条件列是字符串", probeSchema([]readxml.Variable{str}, readxml.Index{Where: "name=a", Method: "A"}), "only bool and integer types"},
+		{"bool 常量写错", probeSchema([]readxml.Variable{flag}, readxml.Index{Where: "on=1", Method: "On"}), "must be true or false"},
 		{"整数越界", probeSchema([]readxml.Variable{{Name: "kind", Type: "int8"}},
-			readxml.Index{Where: "kind=300", Method: "Big"}), "范围内的整数"},
-		{"条件重复", probeSchema([]readxml.Variable{flag}, readxml.Index{Where: "on=true, on=false", Method: "On"}), "重复"},
+			readxml.Index{Where: "kind=300", Method: "Big"}), "is not an integer in the range of int8"},
+		{"条件重复", probeSchema([]readxml.Variable{flag}, readxml.Index{Where: "on=true, on=false", Method: "On"}), "duplicate variable"},
 		{"相同的部分索引", probeSchema([]readxml.Variable{flag},
-			readxml.Index{Where: "on=true", Method: "On"}, readxml.Index{Where: "on = true", Method: "On2"}), "重复"},
+			readxml.Index{Where: "on=true", Method: "On"}, readxml.Index{Where: "on = true", Method: "On2"}), "repeats the primary key or another index"},
 		{"部分索引方法名重复", probeSchema([]readxml.Variable{flag},
-			readxml.Index{Where: "on=true", Method: "On"}, readxml.Index{Where: "on=false", Method: "On"}), "方法名"},
+			readxml.Index{Where: "on=true", Method: "On"}, readxml.Index{Where: "on=false", Method: "On"}), "is already used by another query"},
 		{"部分索引方法名和普通索引重复", probeSchema([]readxml.Variable{str, flag},
-			readxml.Index{Variable: "name"}, readxml.Index{Where: "on=true", Method: "ByName"}), "方法名"},
-		{"lock 列不存在", withLock(probeSchema([]readxml.Variable{str}), "uid"), "不在 bean 里"},
-		{"lock 列不是 int64", withLock(probeSchema([]readxml.Variable{str}), "name"), "必须是 int64"},
-		{"和 foreign 字段同名", probeSchema([]readxml.Variable{{Name: "foreign", Type: "bool"}}), "内部名字冲突"},
-		{"和 LockKey 方法同名", probeSchema([]readxml.Variable{{Name: "lockKey", Type: "int64"}}), "内部名字冲突"},
+			readxml.Index{Variable: "name"}, readxml.Index{Where: "on=true", Method: "ByName"}), "is already used by another query"},
+		{"lock 列不存在", withLock(probeSchema([]readxml.Variable{str}), "uid"), "is not in the bean"},
+		{"lock 列不是 int64", withLock(probeSchema([]readxml.Variable{str}), "name"), "must be int64"},
+		{"和 foreign 字段同名", probeSchema([]readxml.Variable{{Name: "foreign", Type: "bool"}}), "is used inside the generated code"},
+		{"和 LockKey 方法同名", probeSchema([]readxml.Variable{{Name: "lockKey", Type: "int64"}}), "is used inside the generated code"},
 		{"Select 入口方法名重复", probeSchema([]readxml.Variable{
 			{Name: "uid", Type: "int64"}, {Name: "x", Type: "int64"}, {Name: "y", Type: "int64"}, {Name: "z", Type: "int64"}, {Name: "uidX", Type: "int64"},
 		}, readxml.Index{Variable: "uid, x, y"}, readxml.Index{Variable: "uidX, z"}), "SelectByUidX"},
@@ -214,7 +214,7 @@ func TestBuildTableGenRejects(t *testing.T) {
 func TestCheckTablesRejectsSharedBean(t *testing.T) {
 	s := probeSchema([]readxml.Variable{{Name: "name", Type: "string"}})
 	s.Tables = append(s.Tables, readxml.Table{Name: "probe2", Bean: "Probe", PrimaryKey: s.Tables[0].PrimaryKey})
-	if errs := checkTables(s); len(errs) != 1 || !strings.Contains(errs[0], "一个 bean 只能映射一张表") {
+	if errs := checkTables(s); len(errs) != 1 || !strings.Contains(errs[0], "a bean can only be used by one table") {
 		t.Fatalf("期望拒绝共用 bean，实际: %v", errs)
 	}
 }

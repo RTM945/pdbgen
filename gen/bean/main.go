@@ -28,7 +28,7 @@ import (
 )
 
 func main() {
-	schemaFile := flag.String("schema", "./pdb.xml", "pdb.xml 的路径")
+	schemaFile := flag.String("schema", "./pdb.xml", "path of pdb.xml")
 	flag.Parse()
 
 	if err := run(*schemaFile, os.Stdout); err != nil {
@@ -225,13 +225,13 @@ var reservedMethods = map[string]bool{
 func checkVariable(v readxml.Variable) string {
 	switch {
 	case token.IsKeyword(v.Name):
-		return fmt.Sprintf("列名 %q 是 Go 关键字，换个名字（比如 typ、kind）", v.Name)
+		return fmt.Sprintf("column name %q is a Go keyword; use another name (such as typ or kind)", v.Name)
 	case !token.IsIdentifier(v.Name) || v.Name[0] < 'a' || v.Name[0] > 'z':
-		return fmt.Sprintf("列名 %q 必须是小写字母开头的 Go 标识符", v.Name)
+		return fmt.Sprintf("column name %q must be a Go identifier that starts with a lowercase letter", v.Name)
 	case reservedNames[v.Name] || reservedMethods[readxml.PascalCase(v.Name)]:
-		return fmt.Sprintf("列名 %q 和生成代码的内部名字冲突，换个名字", v.Name)
+		return fmt.Sprintf("column name %q is used inside the generated code; use another name", v.Name)
 	case !supportedTypes[v.Type]:
-		return fmt.Sprintf("列 %q 的类型 %q 不支持", v.Name, v.Type)
+		return fmt.Sprintf("column %q has unsupported type %q", v.Name, v.Type)
 	}
 	return ""
 }
@@ -258,22 +258,22 @@ func checkTables(schema *readxml.Schema) []string {
 	types := make(map[string]readxml.Table)
 	for _, t := range schema.Tables {
 		if !validTableName(t.Name) {
-			errs = append(errs, at(schema, t.Line)+fmt.Sprintf("table %q: 表名只能用小写字母、数字和下划线，小写字母开头", t.Name))
+			errs = append(errs, at(schema, t.Line)+fmt.Sprintf("table %q: the table name may only use lowercase letters, digits and underscores, and must start with a letter", t.Name))
 			continue
 		}
 		if fileName(t.Name) == dbNameFile {
-			errs = append(errs, at(schema, t.Line)+fmt.Sprintf("table %q: 生成的文件和放 DBName 的 %s 重名，换个表名", t.Name, dbNameFile))
+			errs = append(errs, at(schema, t.Line)+fmt.Sprintf("table %q: the generated file has the same name as %s, which holds DBName; use another table name", t.Name, dbNameFile))
 			continue
 		}
 		if other, ok := tables[t.Name]; ok {
-			errs = append(errs, at(schema, t.Line)+fmt.Sprintf("table %q 重复定义（第 %d 行已经定义过）", t.Name, other.Line))
+			errs = append(errs, at(schema, t.Line)+fmt.Sprintf("table %q is already defined on line %d", t.Name, other.Line))
 			continue
 		}
 		tables[t.Name] = t
 		typeName := readxml.PascalCase(t.Bean)
 		if other, ok := types[typeName]; ok {
 			errs = append(errs, at(schema, t.Line)+fmt.Sprintf(
-				"table %q 和 %q（第 %d 行）生成同一个类型 %s：一个 bean 只能映射一张表", t.Name, other.Name, other.Line, typeName))
+				"table %q and table %q (line %d) generate the same type %s; a bean can only be used by one table", t.Name, other.Name, other.Line, typeName))
 			continue
 		}
 		types[typeName] = t
@@ -301,19 +301,19 @@ func buildTableGen(schema *readxml.Schema, table readxml.Table) (tableGen, error
 	}
 	bean, err := readxml.FindBean(schema, table.Bean)
 	if err != nil {
-		fail(table.Line, "bean %q 没有定义", table.Bean)
+		fail(table.Line, "bean %q is not defined", table.Bean)
 		return result(gen)
 	}
 	pk := table.PrimaryKey
 	if pk == nil {
-		fail(table.Line, "没有 <primaryKey>")
+		fail(table.Line, "missing <primaryKey>")
 		return result(gen)
 	}
 	gen.TypeName = readxml.PascalCase(bean.Name)
 	gen.ReceiverName = readxml.LowerCamelCase(bean.Name)
 	gen.TableAccessor = readxml.PascalCase(table.Name) + "Table"
 	if !token.IsIdentifier(gen.TypeName) || !token.IsExported(gen.TypeName) {
-		fail(bean.Line, "bean 名 %q 生成的类型名 %q 不是合法的 Go 名字", bean.Name, gen.TypeName)
+		fail(bean.Line, "bean name %q gives the type name %q, which is not a valid Go name", bean.Name, gen.TypeName)
 		return result(gen)
 	}
 
@@ -323,7 +323,7 @@ func buildTableGen(schema *readxml.Schema, table readxml.Table) (tableGen, error
 			fail(v.Line, "%s", msg)
 		}
 		if _, ok := fields[v.Name]; ok {
-			fail(v.Line, "列 %q 重复", v.Name)
+			fail(v.Line, "duplicate column %q", v.Name)
 			continue
 		}
 		f := field{
@@ -345,16 +345,16 @@ func buildTableGen(schema *readxml.Schema, table readxml.Table) (tableGen, error
 	// 身份表、Insert 回填、GetById 的缓存都按 int64 自增主键实现，其他主键一律拒绝。
 	switch {
 	case gen.PK.Name == "":
-		fail(pk.Line, "主键 %q 不在 bean 里", pk.Variable)
+		fail(pk.Line, "primary key %q is not in the bean", pk.Variable)
 		return result(gen)
 	case gen.PK.GoType != "int64" || !pk.AutoIncrement:
-		fail(pk.Line, "主键 %q 必须是 int64 且 autoIncrement=\"true\"", pk.Variable)
+		fail(pk.Line, "primary key %q must be int64 with autoIncrement=\"true\"", pk.Variable)
 	}
 	switch {
 	case len(gen.UpdateFields) == 0:
-		fail(bean.Line, "除主键外至少要有一列")
+		fail(bean.Line, "the table needs at least one column besides the primary key")
 	case len(gen.UpdateFields) > 64:
-		fail(bean.Line, "除主键外最多 64 列（dirty 是 uint64 位掩码）")
+		fail(bean.Line, "the table can have at most 64 columns besides the primary key")
 	}
 
 	// lock 列的值是保护这一行的 bigint 咨询锁的 key（docs/design.md 2.8），所以必须是 int64。
@@ -362,9 +362,9 @@ func buildTableGen(schema *readxml.Schema, table readxml.Table) (tableGen, error
 		f, ok := fields[table.Lock]
 		switch {
 		case !ok:
-			fail(table.Line, "lock=%q 不在 bean 里", table.Lock)
+			fail(table.Line, "lock=%q is not in the bean", table.Lock)
 		case f.GoType != "int64":
-			fail(table.Line, "lock 列 %q 是 %s，必须是 int64（它的值是 bigint 咨询锁的 key）", table.Lock, f.GoType)
+			fail(table.Line, "lock column %q is %s, but it must be int64 (its value is the advisory lock key)", table.Lock, f.GoType)
 		default:
 			gen.Lock = &f
 		}
@@ -396,7 +396,7 @@ func buildTableGen(schema *readxml.Schema, table readxml.Table) (tableGen, error
 	entries := map[string]*selectEntry{}
 	addSelect := func(line int, key string, cols []field) {
 		if err := gen.addSelectEntries(entries, cols); err != "" {
-			fail(line, "索引 (%s) %s", key, err)
+			fail(line, "index (%s): %s", key, err)
 		}
 	}
 	addSelect(pk.Line, pk.Variable, []field{gen.PK})
@@ -410,18 +410,18 @@ func buildTableGen(schema *readxml.Schema, table readxml.Table) (tableGen, error
 				continue
 			}
 			if !token.IsIdentifier(index.Method) || !token.IsExported(index.Method) {
-				fail(index.Line, "部分索引（where=%q）要用 method 指定方法名，大写字母开头的 Go 标识符", index.Where)
+				fail(index.Line, "partial index (where=%q) needs a method name: a Go identifier that starts with an uppercase letter", index.Where)
 				continue
 			}
 			if len(vars) == 0 && index.Unique {
-				fail(index.Line, "部分索引 %s 没有 variable，不能 unique", index.Method)
+				fail(index.Line, "partial index %s has no variable, so it cannot be unique", index.Method)
 				continue
 			}
 		case index.Method != "":
-			fail(index.Line, "method=%q 只用于部分索引，要配 where", index.Method)
+			fail(index.Line, "method=%q is only for partial indexes; add where", index.Method)
 			continue
 		case len(vars) == 0:
-			fail(index.Line, "<index> 既没有 variable 也没有 where")
+			fail(index.Line, "<index> needs variable or where")
 			continue
 		}
 		key := strings.Join(vars, ",")
@@ -429,7 +429,7 @@ func buildTableGen(schema *readxml.Schema, table readxml.Table) (tableGen, error
 			key += " WHERE " + readxml.WhereSQL(conds, func(s string) string { return s })
 		}
 		if seen[key] {
-			fail(index.Line, "索引 (%s) 和主键或另一个索引重复", key)
+			fail(index.Line, "index (%s) repeats the primary key or another index", key)
 			continue
 		}
 		seen[key] = true
@@ -441,10 +441,10 @@ func buildTableGen(schema *readxml.Schema, table readxml.Table) (tableGen, error
 			f, found := fields[name]
 			switch {
 			case !found:
-				fail(index.Line, "索引 (%s) 里的列 %q 不在 bean 里", key, name)
+				fail(index.Line, "index (%s): column %q is not in the bean", key, name)
 				ok = false
 			case used[name]:
-				fail(index.Line, "索引 (%s) 里列 %q 重复", key, name)
+				fail(index.Line, "index (%s): duplicate column %q", key, name)
 				ok = false
 			}
 			used[name] = true
@@ -455,7 +455,7 @@ func buildTableGen(schema *readxml.Schema, table readxml.Table) (tableGen, error
 		}
 		q := gen.newQuery(indexFields, conds, index.Unique, index.Method)
 		if names[q.Suffix] || funcs[q.Func] {
-			fail(index.Line, "索引 (%s) 生成的方法名 %s 和别的查询重复", key, q.Suffix)
+			fail(index.Line, "index (%s): the generated method name %s is already used by another query", key, q.Suffix)
 			continue
 		}
 		names[q.Suffix], funcs[q.Func] = true, true
@@ -538,7 +538,7 @@ func (gen *tableGen) addSelectEntries(entries map[string]*selectEntry, cols []fi
 			entries[method] = e
 			gen.SelectEntries = append(gen.SelectEntries, e)
 		case e.Key != strings.Join(key, ","):
-			return fmt.Sprintf("生成的方法名 %s 和等值列 (%s) 的重复，换个列名", method, e.Key)
+			return fmt.Sprintf("the generated method name %s is already used for columns (%s); rename a column", method, e.Key)
 		}
 		if !slices.ContainsFunc(e.Next, func(c selectColumn) bool { return c.Field.Name == next.Name }) {
 			e.Next = append(e.Next, selectColumn{

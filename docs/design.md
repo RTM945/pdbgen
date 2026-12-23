@@ -339,6 +339,12 @@ genddl 的输出包在 `BEGIN; ... COMMIT;` 里（PostgreSQL 的 DDL 是事务�
 - **留着的**：写错了不报错或者很难查的检查，比如不认识的属性、标识符超过 63 字节、索引重名。
 - **影响范围**：原来能用的写法都不变，生成代码不变。
 
+### 2026-12-22 报错和日志改成英文
+
+- **改了什么**：运行时、两个生成器、模板里所有的报错、panic、日志、命令行参数说明，以及 genddl 输出的注释，都改成简单的英文。代码注释和文档还是中文。
+- **影响范围**：只有文字变了，错误类型、SQLSTATE、什么时候报错都不变。按中文文字匹配错误的代码要改（本来就应该用 `errors.Is` / `errors.As`）。生成代码里 `Insert` 的 panic 文字也变了，重新生成后才是英文。
+- 顺带改正：改别的锁保护的行时，旧提示说"把几个 key 都写上"，但 `AdvisoryLock` 只收一个 key，英文版去掉了这句。
+
 ### 2026-12-21 生成 Select 链：索引上的范围、排序、LIMIT 查询
 
 - **改了什么**：生成器按主键和普通索引的前缀生成 `Select(ctx)` / `SelectBy<等值列>(ctx, …)` 入口和每一步的类型（`Where<列>`、`And<列>`、`OrderBy<列>`），`dbctx` 新增 `Select` / `Ordered` / `Descending` / `Limited`（`Desc`、`Limit`、`List`、`First`）和 `CheckNoPendingDelete`：带 LIMIT 的查询在本事务有这张表还没落库的删除时 panic。

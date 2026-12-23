@@ -75,7 +75,7 @@ func TestOwnedRowNeedsItsLock(t *testing.T) {
 			return nil
 		})
 	})
-	if want := fmt.Sprintf("由 uid=%d 的锁保护，当前事务没有持有这把锁", uidB); !strings.Contains(msg, want) {
+	if want := fmt.Sprintf("is protected by the lock uid=%d, but this transaction does not hold that lock", uidB); !strings.Contains(msg, want) {
 		t.Fatalf("改别人的行应该 panic（%s），实际: %q", want, msg)
 	}
 	if got := mailState(t, ctx, mailB); got != 1 {
@@ -127,7 +127,7 @@ func TestOwnedRowWithoutLock(t *testing.T) {
 					return nil
 				})
 			})
-			if !strings.Contains(msg, "当前事务没有持有这把锁") {
+			if !strings.Contains(msg, "this transaction does not hold that lock") {
 				t.Fatalf("应该 panic，实际: %q", msg)
 			}
 		})
@@ -189,7 +189,7 @@ func TestLostUpdateIsCaught(t *testing.T) {
 	if errB != nil {
 		t.Fatalf("B 自己的请求应该照常提交: %v", errB)
 	}
-	if !strings.Contains(aPanic, "当前事务没有持有这把锁") {
+	if !strings.Contains(aPanic, "this transaction does not hold that lock") {
 		t.Fatalf("A 改 B 的行应该 panic，实际: %q", aPanic)
 	}
 	if got := mailState(t, ctx, mailB); got != 2 {

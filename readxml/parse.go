@@ -73,7 +73,7 @@ func parseXML(r io.Reader, file string) (*node, error) {
 			n := &node{name: t.Name.Local, attrs: t.Attr, line: line}
 			if len(stack) == 0 {
 				if root != nil {
-					return nil, fmt.Errorf("%s:%d: 只能有一个根元素", file, line)
+					return nil, fmt.Errorf("%s:%d: only one root element is allowed", file, line)
 				}
 				root = n
 			} else {
@@ -86,7 +86,7 @@ func parseXML(r io.Reader, file string) (*node, error) {
 		}
 	}
 	if root == nil {
-		return nil, fmt.Errorf("%s: 没有根元素", file)
+		return nil, fmt.Errorf("%s: no root element", file)
 	}
 	return root, nil
 }
@@ -103,7 +103,7 @@ func (p *parser) errorf(line int, format string, args ...any) {
 func (p *parser) schema(root *node) *Schema {
 	s := &Schema{File: p.file}
 	if root.name != "pdb" {
-		p.errorf(root.line, "根元素应该是 <pdb>，实际是 <%s>", root.name)
+		p.errorf(root.line, "the root element must be <pdb>, got <%s>", root.name)
 		return s
 	}
 	p.attrs(root, map[string]any{
@@ -133,7 +133,7 @@ func (p *parser) schema(root *node) *Schema {
 		case "table":
 			s.Tables = append(s.Tables, p.table(c))
 		default:
-			p.errorf(c.line, "<pdb> 里不认识的元素 <%s>：只能是 <bean>、<table>", c.name)
+			p.errorf(c.line, "unknown element <%s> in <pdb>; use <bean> or <table>", c.name)
 		}
 	}
 	return s
@@ -144,7 +144,7 @@ func (p *parser) bean(n *node) Bean {
 	p.attrs(n, map[string]any{"name": &b.Name}, "name")
 	for _, c := range n.children {
 		if c.name != "variable" {
-			p.errorf(c.line, "<bean> 里不认识的元素 <%s>：只能是 <variable>", c.name)
+			p.errorf(c.line, "unknown element <%s> in <bean>; use <variable>", c.name)
 			continue
 		}
 		v := Variable{Line: c.line}
@@ -171,7 +171,7 @@ func (p *parser) table(n *node) Table {
 			}, "variable")
 			p.leaf(c)
 			if t.PrimaryKey != nil {
-				p.errorf(c.line, "<table name=%q> 有多个 <primaryKey>", t.Name)
+				p.errorf(c.line, "<table name=%q> has more than one <primaryKey>", t.Name)
 				continue
 			}
 			t.PrimaryKey = pk
@@ -187,7 +187,7 @@ func (p *parser) table(n *node) Table {
 			p.leaf(c)
 			t.Indexes = append(t.Indexes, ix)
 		default:
-			p.errorf(c.line, "<table> 里不认识的元素 <%s>：只能是 <primaryKey>、<index>", c.name)
+			p.errorf(c.line, "unknown element <%s> in <table>; use <primaryKey> or <index>", c.name)
 		}
 	}
 	return t
@@ -196,7 +196,7 @@ func (p *parser) table(n *node) Table {
 // leaf 报告不该有子元素的元素里出现的子元素。
 func (p *parser) leaf(n *node) {
 	for _, c := range n.children {
-		p.errorf(c.line, "<%s> 里不能有子元素 <%s>", n.name, c.name)
+		p.errorf(c.line, "<%s> cannot contain <%s>", n.name, c.name)
 	}
 }
 
@@ -213,10 +213,10 @@ func (p *parser) attrs(n *node, fields map[string]any, required ...string) {
 		dst, ok := fields[name]
 		switch {
 		case !ok:
-			p.errorf(n.line, "<%s> 不认识的属性 %s", n.name, name)
+			p.errorf(n.line, "<%s> has an unknown attribute %s", n.name, name)
 			continue
 		case seen[name]:
-			p.errorf(n.line, "<%s> 的属性 %s 写了两次", n.name, name)
+			p.errorf(n.line, "<%s> has attribute %s twice", n.name, name)
 			continue
 		}
 		seen[name] = true
@@ -237,15 +237,15 @@ func (p *parser) attrs(n *node, fields map[string]any, required ...string) {
 		case *int64:
 			*dst, err = parseInt[int64](v, 64)
 		default:
-			panic(fmt.Sprintf("readxml: 属性 %s 的类型 %T 没有实现", name, dst))
+			panic(fmt.Sprintf("readxml: attribute %s has unsupported type %T", name, dst))
 		}
 		if err != nil {
-			p.errorf(n.line, "<%s> 的属性 %s=%q 不是合法的%s", n.name, name, a.Value, kindOf(dst))
+			p.errorf(n.line, "<%s> attribute %s=%q is not a valid %s", n.name, name, a.Value, kindOf(dst))
 		}
 	}
 	for _, name := range required {
 		if s, ok := fields[name].(*string); !seen[name] || ok && *s == "" {
-			p.errorf(n.line, "<%s> 缺少属性 %s", n.name, name)
+			p.errorf(n.line, "<%s> is missing attribute %s", n.name, name)
 		}
 	}
 }
@@ -260,7 +260,7 @@ func parseInt[T int | int32 | int64](v string, bits int) (T, error) {
 
 func kindOf(dst any) string {
 	if _, ok := dst.(*bool); ok {
-		return "布尔值（true / false）"
+		return "boolean (true or false)"
 	}
-	return "整数"
+	return "integer"
 }

@@ -52,10 +52,10 @@ type DBIndex struct {
 }
 
 func main() {
-	schemaFile := flag.String("schema", "./pdb.xml", "pdb.xml 的路径")
-	url := flag.String("url", "", "连这个库，代替 pdb.xml 里的 url（带密码的 url 不写进 pdb.xml 时用）；空 = 用 pdb.xml 的")
-	base := flag.String("base", "", "不连库，当库里是另一份 pdb.xml 用 genddl 建出来的样子（打两个版本之间的增量）；"+
-		"empty = 空库（打完整的建表语句）；空 = 连库")
+	schemaFile := flag.String("schema", "./pdb.xml", "path of pdb.xml")
+	url := flag.String("url", "", "database to connect to, instead of the url in pdb.xml (use it to keep a password out of pdb.xml); empty = the url in pdb.xml")
+	base := flag.String("base", "", "do not connect; compare with the tables of another pdb.xml and print the changes between the two versions; "+
+		"the word empty = an empty database (print the full DDL); not set = connect to the database")
 	flag.Parse()
 
 	if err := run(*schemaFile, *url, *base, os.Stdout); err != nil {
@@ -139,7 +139,7 @@ func checkNames(schema *readxml.Schema) error {
 	var errs []string
 	tooLong := func(line int, what, name, hint string) {
 		if len(name) > maxIdentifier {
-			errs = append(errs, at(schema, line)+fmt.Sprintf("%s %q 有 %d 字节，超过了 PostgreSQL 的 %d 字节%s", what, name, len(name), maxIdentifier, hint))
+			errs = append(errs, at(schema, line)+fmt.Sprintf("%s %q is %d bytes long, over the PostgreSQL limit of %d%s", what, name, len(name), maxIdentifier, hint))
 		}
 	}
 	type owner struct {
@@ -149,7 +149,7 @@ func checkNames(schema *readxml.Schema) error {
 	names := make(map[string]owner)
 	unique := func(line int, what, name string) {
 		if other, ok := names[name]; ok {
-			errs = append(errs, at(schema, line)+fmt.Sprintf("%s %q 和第 %d 行的%s重名（表、主键、索引在一个 schema 里共用名字）", what, name, other.line, other.what))
+			errs = append(errs, at(schema, line)+fmt.Sprintf("%s %q has the same name as the %s on line %d (tables, primary keys and indexes share names in a schema)", what, name, other.what, other.line))
 			return
 		}
 		names[name] = owner{what, line}
@@ -157,22 +157,22 @@ func checkNames(schema *readxml.Schema) error {
 
 	tooLong(1, "schema", schema.Schema, "")
 	for _, t := range schema.Tables {
-		tooLong(t.Line, "表名", t.Name, "")
-		unique(t.Line, "表", t.Name)
+		tooLong(t.Line, "table name", t.Name, "")
+		unique(t.Line, "table", t.Name)
 		if bean, err := readxml.FindBean(schema, t.Bean); err == nil {
 			for _, v := range bean.Variables {
-				tooLong(v.Line, "列名", readxml.SnakeCase(v.Name), "")
+				tooLong(v.Line, "column name", readxml.SnakeCase(v.Name), "")
 			}
 		}
 		if t.PrimaryKey != nil {
 			name := primaryKeyName(t)
-			tooLong(t.PrimaryKey.Line, "主键名", name, "，用 <primaryKey name=\"...\"> 起一个短的")
-			unique(t.PrimaryKey.Line, "主键", name)
+			tooLong(t.PrimaryKey.Line, "primary key name", name, "; set a shorter one with <primaryKey name=\"...\">")
+			unique(t.PrimaryKey.Line, "primary key", name)
 		}
 		for _, index := range t.Indexes {
 			name := indexName(t, index)
-			tooLong(index.Line, "索引名", name, "，用 <index name=\"...\"> 起一个短的")
-			unique(index.Line, "索引", name)
+			tooLong(index.Line, "index name", name, "; set a shorter one with <index name=\"...\">")
+			unique(index.Line, "index", name)
 		}
 	}
 	if len(errs) > 0 {
@@ -700,7 +700,7 @@ func indexDefinition(schema *readxml.Schema, table readxml.Table, index readxml.
 	}
 
 	if index.Method == "" {
-		return nil, "", fmt.Errorf("table %s: 部分索引（where=%q）要用 method 指定名字", table.Name, index.Where)
+		return nil, "", fmt.Errorf("table %s: partial index (where=%q) needs a method name", table.Name, index.Where)
 	}
 	if table.PrimaryKey == nil {
 		return nil, "", fmt.Errorf("table %s has no primary key", table.Name)

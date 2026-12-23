@@ -275,9 +275,9 @@ func TestCheckNames(t *testing.T) {
 		t.Fatal("应该报错")
 	}
 	for _, want := range []string{
-		`pdb.xml:8: 主键名 "pk_user_activity_reward_progress_for_the_spring_festival_event_id" 有 65 字节`,
+		`pdb.xml:8: primary key name "pk_user_activity_reward_progress_for_the_spring_festival_event_id" is 65 bytes long`,
 		`<primaryKey name="...">`,
-		`pdb.xml:9: 索引名`, `<index name="...">`,
+		`pdb.xml:9: index name`, `<index name="...">`,
 	} {
 		if !strings.Contains(err.Error(), want) {
 			t.Errorf("错误里应该有 %q，实际:\n%v", want, err)
@@ -291,7 +291,7 @@ func TestCheckNames(t *testing.T) {
 	}
 
 	s.Tables[0].Indexes[0].Name = s.Tables[0].Name
-	if err := checkNames(s); err == nil || !strings.Contains(err.Error(), "重名") {
+	if err := checkNames(s); err == nil || !strings.Contains(err.Error(), "has the same name as") {
 		t.Fatalf("索引和表重名应该报错，实际: %v", err)
 	}
 }

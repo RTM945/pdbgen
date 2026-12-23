@@ -52,18 +52,18 @@ func (s Select[R]) bound(step, op string, v any) Select[R] {
 	switch op {
 	case ">", ">=":
 		if s.lowerOp != "" {
-			panic(fmt.Sprintf("pdbgen: %s: %s 已经有下界 %s %v，%s 不能再加 %s %v（一个下界、一个上界）",
+			panic(fmt.Sprintf("pdbgen: %s: %s already has a lower bound %s %v, so %s cannot add %s %v (only one lower and one upper bound are allowed)",
 				s.table.Table, s.column, s.lowerOp, s.lower, step, op, v))
 		}
 		s.lowerOp, s.lower = op, v
 	case "<", "<=":
 		if s.upperOp != "" {
-			panic(fmt.Sprintf("pdbgen: %s: %s 已经有上界 %s %v，%s 不能再加 %s %v（一个下界、一个上界）",
+			panic(fmt.Sprintf("pdbgen: %s: %s already has an upper bound %s %v, so %s cannot add %s %v (only one lower and one upper bound are allowed)",
 				s.table.Table, s.column, s.upperOp, s.upper, step, op, v))
 		}
 		s.upperOp, s.upper = op, v
 	default:
-		panic(fmt.Sprintf("pdbgen: %s: %s 的运算符只能是 >、>=、<、<=，实际 %q（等值条件写在 SelectByXxx 的参数里）",
+		panic(fmt.Sprintf("pdbgen: %s: the operator of %s must be >, >=, < or <=, got %q (for equality, use the SelectByXxx arguments)",
 			s.table.Table, step, op))
 	}
 	return s
@@ -113,7 +113,7 @@ func (l Limited[R]) List() []R { return l.o.run(l.n) }
 
 func checkLimit(table string, n int) int {
 	if n <= 0 {
-		panic(fmt.Sprintf("pdbgen: %s: Limit(%d)：n 必须大于 0；不限行数就不写 Limit", table, n))
+		panic(fmt.Sprintf("pdbgen: %s: Limit(%d): n must be greater than 0; for no limit, leave out Limit", table, n))
 	}
 	return n
 }
@@ -187,8 +187,8 @@ func CheckNoPendingDelete(ctx context.Context, table string) {
 	for _, rec := range txn.Records() {
 		if rec.TableName() == table && rec.IsDeleted() {
 			panic(fmt.Sprintf(
-				"pdbgen: %s id=%d 在本事务里标记了删除、还没落库，不能再带 LIMIT 查 %s"+
-					"（删除的行被滤掉后返回不到 LIMIT 行，看起来像是没有下一页）；请把查询挪到删除之前",
+				"pdbgen: %s id=%d has an unsaved delete, so %s cannot be queried with LIMIT now: "+
+					"deleted rows are dropped from the result, so it could look like the last page. Run the query before the delete",
 				table, rec.Identity(), table,
 			))
 		}
