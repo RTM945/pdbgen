@@ -217,13 +217,14 @@ func Init(ctx context.Context, pdb *readxml.Schema) error {
 	return Open(ctx, SchemaConfig(pdb))
 }
 
-// buildBeginSQL 拼出每个事务的开头：BEGIN 加上 SET LOCAL。不带参数的 Exec 走简单协议，
+// buildBeginSQL 拼出每个事务的开头：BEGIN 加上 SET LOCAL。隔离级别写明，不用库、角色的默认值：等到咨询锁之后要读到
+// 前一个持有者提交的数据，只有 READ COMMITTED 每条语句重新取快照才行（docs/design.md 第 3 节）。不带参数的 Exec 走简单协议，
 // 多条语句一次往返发完——所以无论加不加锁，这几个超时都生效，也不多花往返。
 // transaction_timeout 在事务里 SET LOCAL 时从这一刻开始计时（PG 18 实测），和从 BEGIN 算只差这一次往返。
 // 超时按毫秒向上取整：PostgreSQL 里 0 表示不限，不足 1ms 的超时不能变成 0。
 func buildBeginSQL(statementTimeout, idleInTransactionSessionTimeout, lockTimeout, transactionTimeout time.Duration) string {
 	var b strings.Builder
-	b.WriteString("BEGIN")
+	b.WriteString("BEGIN ISOLATION LEVEL READ COMMITTED")
 	for _, s := range []struct {
 		name string
 		d    time.Duration

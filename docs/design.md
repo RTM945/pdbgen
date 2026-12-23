@@ -264,7 +264,7 @@ b.SetTotal(42)
 
 - **时间一律是毫秒**：`pdb.xml` 里的时间属性都以 `Ms` 结尾。
 - **零值用默认值**：`Config`（以及 `pdb.xml`）里没写的连接池参数沿用 pgx 的默认值（连接串里的 `pool_max_conns` 等参数照常生效），只有写了的才覆盖。负数当没写；`MinConns` 大于 `MaxConns` 时 `Open` 报错。以前没写的属性被当成 0 覆盖上去：`poolHealthCheckPeriodMs` 没写时 pgx 的后台 goroutine 会 panic，整个进程崩掉；`poolMaxConnLifetimeMs` 没写时连接永不过期。
-- `statementTimeoutMs` / `idleInTransactionSessionTimeoutMs` / `lockTimeoutMs` 拼进 BEGIN：`BEGIN; SET LOCAL statement_timeout = ...; ...`。不带参数的 Exec 走简单协议，一次往返发完，所以**每个事务都有这三个超时**，加不加锁都一样，也不多花往返。拿咨询锁的语句也拼在同一条消息的最后，这三个超时对它同样生效。不足 1ms 的超时按 1ms 下发（PostgreSQL 里 0 表示不限）。
+- `statementTimeoutMs` / `idleInTransactionSessionTimeoutMs` / `lockTimeoutMs` 拼进 BEGIN：`BEGIN ISOLATION LEVEL READ COMMITTED; SET LOCAL statement_timeout = ...; ...`。不带参数的 Exec 走简单协议，一次往返发完，所以**每个事务都有这三个超时**，加不加锁都一样，也不多花往返。拿咨询锁的语句也拼在同一条消息的最后，这三个超时对它同样生效。不足 1ms 的超时按 1ms 下发（PostgreSQL 里 0 表示不限）。
 - `transactionTimeoutMs` 是客户端预算：一次 `Procedure`（BEGIN 到 COMMIT 前）或一次 `dbpool.Query` 回调的总时长上限。超过时返回 `ErrTimeout`（同时满足 `errors.Is(err, context.DeadlineExceeded)`）；调用方自己的 ctx 到期或被取消时不带 `ErrTimeout`，调用方能分清"服务端慢了"和"客户端走了"。ctx 到期时 pgx 立刻返回、关掉这条连接，并在后台另开一条连接发 CancelRequest，服务端正在跑的语句随之停下（直连实测在 0.1 秒左右）。取消请求**不保证送达**（网络断了、连不上新连接），兜底仍然靠 `statement_timeout`。
 - `serverTransactionTimeoutMs`（`Config.ServerTransactionTimeout`）是服务端的兜底：PG 17+ 的 `transaction_timeout`，和另外三个一起拼进 BEGIN。客户端预算到期后，取消请求没送到时服务端的事务可能还在跑，`statement_timeout` 管不住"每条都不慢、加起来很慢"，也管不住语句之间的空闲；有了它，服务端的事务也有总时长上限。注意：
     - 它超时是**断开整个会话**（FATAL，SQLSTATE 25P04），不是取消语句。经过 pgBouncer 时，pgBouncer 到 PG 的那条连接会被关掉，所以它只做兜底，必须**大于** `transactionTimeoutMs`（否则 `Open` 报错），让调用方先拿到 `ErrTimeout`。
@@ -277,6 +277,7 @@ b.SetTotal(42)
 - `COMMIT` 一旦发出，就不受预算和调用方取消的影响：要等到结果，避免"客户端不知道提交成功没有"导致重试重复发放。但最多等 `commitTimeoutMs`（`Config.CommitTimeout`，默认 30s）：网络半断时 pgx 会一直等到 TCP 超时（Linux 默认十几分钟），请求和连接都挂在那里。等不到结果（超时或连接断开）返回 `ErrCommitUnknown`：可能提交了也可能没有，内存对象不回滚，两种钩子都不执行。ROLLBACK 同样最多等这么久，等不到就关掉连接，由服务端回滚。
 - 咨询锁是**替代 `SELECT ... FOR UPDATE` 的行级串行手段**，在事务开头获取（见 3.1）。玩家请求用 try 版，GM/RPC 写请求用阻塞版（README）。单 bigint 和双 int32 是两个互不重叠的 key 空间。
 
+- **事务固定是 READ COMMITTED**，写在 BEGIN 里，不用库、角色的默认值，也没有配置项。咨询锁靠它才有意义：READ COMMITTED 每条语句重新取快照，等到锁之后的查询能看到前一个持有者提交的数据。REPEATABLE READ 和 SERIALIZABLE 的快照在事务的第一条查询就定了，也就是拿锁那条，那时前一个持有者还没提交：等到了锁读到的仍是旧值，"没有才插"会插两次，而且两个事务都提交成功（`TestLockWaitReadsCommitted`）。
 - **拿锁和 BEGIN 是一次往返**（`DB.begin`）：try 锁写成 `SELECT 1 WHERE pg_try_advisory_xact_lock(...)`，拿到了是一行、没拿到是零行，从语句的结果就能知道，不用再问一次；没有确认拿到锁一定不进回调。没拿到、等超时时先 ROLLBACK，连接留在池里。业务的查询不能也拼进来：和拿锁写在同一条语句（CTE）里时，快照在等锁之前就定了，读到的是前一个持有者提交之前的旧值，写回去就丢更新。
 - 事务由框架自己的 `sqlTx` 管，不用 `pgx.Tx`（它的 `BeginTx` 不返回语句的结果）。事务结束时没能正常 COMMIT / ROLLBACK 的连接（断了、还有没读完的结果）当场断开，不还给池。`dbctx.SQLTxFromCtx` 的结果留到事务结束后再用会 panic。
 
@@ -332,7 +333,7 @@ Procedure(ctx, ProcedureOptions{Lock: AdvisoryLock2(ns, id)}, fn)      // 双 in
 - `Procedures`：每次 Procedure 按结果记一项：`Committed`、`Busy`（锁没拿到）、`TimedOut`（超过预算）、`Failed`（其他原因没有提交，包括 BEGIN 失败和 `runtime.Goexit`）、`Panicked`、`Unknown`（提交结果不确定）。被拒绝的调用（嵌套、没有打开）不计。
 - `ProcedureTime`：每次 Procedure 的耗时分布，从等池里的连接开始，到 COMMIT / ROLLBACK 有了结果，不含钩子。不管什么结果都记一次，`Count` 等于 `Procedures` 各项之和。
 - `LockTime`：加锁的 Procedure 发出 BEGIN 和拿锁的语句、等到结果的耗时分布（一次往返加上等锁），拿到、没拿到都记；不加锁的 Procedure 不记。
-- `DBCalls`：所有 Procedure 和数据库**逻辑交互**的次数，发一次、等一次结果算一次：一条语句是一次，一个 Batch 不管几条也是一次，BEGIN（带着加锁）、COMMIT、ROLLBACK 各一次。直连时等于网络往返次数（`TestRoundTrips` 在网络上数过），有两样不算在内：连接空闲超过 1 秒时 pgxpool 借出前的一次 ping，大结果、大 Batch 分成的多个包。`Statements` 是其中业务的 SQL 条数，不含事务控制和加锁。
+- `DBCalls`：所有 Procedure 和数据库**逻辑交互**的次数，发一次、等一次结果算一次：一条语句是一次，一个 Batch 不管几条也是一次，BEGIN（带着加锁）、COMMIT、ROLLBACK 各一次。它不是网络包数，也不保证等于网络上的收发轮次；直连时两者相等（`TestRoundTrips` 用 TCP 代理数过），只有两样例外：连接空闲超过 1 秒时 pgxpool 借出前的一次 ping，大结果、大 Batch 分成的多个包。`Statements` 是其中业务的 SQL 条数，不含事务控制和加锁。
 - `HookTime`：一次 Procedure 执行全部钩子的耗时分布，没注册钩子的不记；`HookPanics` 是 panic 的钩子个数，详情在日志里。
 - 分布都是 `Histogram{Count, Sum, Buckets}`，形状和 Prometheus 的 histogram 一样：桶是累计的，上界固定，从 1ms 到 10s。
 - `Pool`：pgxpool 的统计（连接数、借连接的次数和等待时间、等不到连接的次数等）。
@@ -377,7 +378,7 @@ Procedure(ctx, ProcedureOptions{Lock: AdvisoryLock2(ns, id)}, fn)      // 双 in
 | `DeleteById` | 先 `GetById`（缓存优先），找不到返回 false；找到后标记删除 |
 | `GetByYyy` | **unique 索引**查询（`index unique="true"`） |
 | `ListByYyy` | **非 unique 索引**查询，返回 `[]*Xxx` |
-| `ListByYyys(ctx, …, 一组值)` | 索引写了 `batch="true"` 时另外生成，最后一列给一组值（`= ANY`），一次往返：`uid,confId` 是 `ListByUidConfIds(ctx, uid, confIds)`。空切片不访问数据库；顺序不定；其他规则和 `ListByYyy` 相同（每次都查库，2.2、2.3 的检查照做） |
+| `ListByYyys(ctx, …, 一组值)` | 索引写了 `batch="true"` 时另外生成，最后一列给一组值（`= ANY`），一次往返：`uid,confId` 是 `ListByUidConfIds(ctx, uid, confIds)`。空切片不访问数据库；顺序不定；其他规则和 `ListByYyy` 相同（每次都查库，2.2、2.3 的检查照做）。参数名是最后一列加 `s`，和前面的列重名时接着加：`tags,tag` 是 `ListByTagsTags(ctx, tags, tagss)`。前面的列叫 `len` 或 `nil` 时 genbean 报错：生成的代码要用这两个名字 |
 | `List<Method>`，unique 时 `Get<Method>` | **部分索引**查询（`index where="..." method="..."`），参数是 `variable` 里的列，条件常量写死在 SQL 里 |
 | `Select` / `SelectBy<等值列>` | 范围、排序、LIMIT 查询的入口（Select 链），按主键和普通索引的前缀生成，见下文 |
 | `GetAll` | 全表，返回 `[]*Xxx`。不分页：事务里的 `GetAll` 会把每一行都登记进身份表、拍一份快照，只用在小表上（配置、全服邮件），大表用索引查询 |
@@ -528,6 +529,16 @@ ptable.ChatMessageTable.SelectByUidNpcId(ctx, uid, npcId).CreatedAtBetween(from,
 - **Procedure 与 Transaction 的职责划分与命名**：[design-procedure-transaction.md](design-procedure-transaction.md)（提案，Phase 1-5 已实施）。实施时并入本文正文，并在变更记录里留痕。
 
 ## 7. 变更记录
+
+### 2026-12-23 第三轮审查：隔离级别写明、批量查询的参数重名、两处测试误判
+
+过程和数据见 [tasks/2026-12-23-third-review.md](tasks/2026-12-23-third-review.md)。
+
+- **运行时**：BEGIN 写明 `ISOLATION LEVEL READ COMMITTED`（第 3 节）。以前用库、角色的默认值，被改成 REPEATABLE READ 时，等到咨询锁之后读到的是旧数据。往返次数不变。
+- **生成代码**：`batch="true"` 的参数名和前面的列重名时接着加 `s`，以前生成出来编不过；前面的列叫 `len`、`nil` 时报错（第 4 节）。已有的生成代码不变。
+- **测试**：连接有没有留在池里改用 pgxpool 新建连接的次数判断，不看后端 PID；往返测试里"该失败却成功"以前会漏掉。
+- **升级**：更新 pdbgen 即可，不用重新生成代码，没有数据库迁移。
+
 
 ### 2026-12-23 减少往返：BEGIN 和加锁合并、普通表的 InsertAll、按一组值查询、交互次数统计
 

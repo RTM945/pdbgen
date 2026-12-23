@@ -147,7 +147,6 @@ func TestGenerateTableSelect(t *testing.T) {
 	}
 }
 
-// TestBuildTableGenRejects 框架不支持的写法在生成阶段直接报错，而不是生成出编不过或跑不对的代码。
 // TestGenerateTableBatch batch="true" 多生成一个最后一列给一组值的查询，其他查询不变；不写就没有。
 func TestGenerateTableBatch(t *testing.T) {
 	vars := []readxml.Variable{{Name: "uid", Type: "int64"}, {Name: "confId", Type: "int32"}, {Name: "code", Type: "string"}}
@@ -169,6 +168,7 @@ func TestGenerateTableBatch(t *testing.T) {
 	}
 }
 
+// TestBuildTableGenRejects 框架不支持的写法在生成阶段直接报错，而不是生成出编不过或跑不对的代码。
 func TestBuildTableGenRejects(t *testing.T) {
 	str := readxml.Variable{Name: "name", Type: "string"}
 	flag := readxml.Variable{Name: "on", Type: "bool"}
