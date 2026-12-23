@@ -185,7 +185,7 @@ func (d *DB) procedure(ctx context.Context, opts ProcedureOptions, fn func(conte
 	case err == nil:
 		txn.end()
 		d.stats.committed.Add(1)
-		runHooks(hookCtx, "after-commit", txn.afterCommit)
+		d.runHooks(hookCtx, "after-commit", txn.afterCommit)
 		return nil
 	case rolledBack:
 		d.rollback(hookCtx, tx, txn)
@@ -237,7 +237,17 @@ func (d *DB) rollback(hookCtx context.Context, tx pgx.Tx, txn *transaction) {
 	defer cancel()
 	_ = tx.Rollback(ctx) // 连接断了或者等超时也没关系：连接会被关掉，服务端随之回滚
 	d.stats.procedureTime.observe(time.Since(txn.start))
-	runHooks(hookCtx, "after-rollback", txn.afterRollback)
+	d.runHooks(hookCtx, "after-rollback", txn.afterRollback)
+}
+
+// runHooks 执行钩子，记下耗时和 panic 的个数。
+func (d *DB) runHooks(ctx context.Context, kind string, hooks []func(context.Context)) {
+	if len(hooks) == 0 {
+		return
+	}
+	start := time.Now()
+	d.stats.hookPanics.Add(runHooks(ctx, kind, hooks))
+	d.stats.hookTime.observe(time.Since(start))
 }
 
 // failed 记一次没有提交的 Procedure，返回交给调用方的错误：预算到期造成的带上 ErrTimeout。

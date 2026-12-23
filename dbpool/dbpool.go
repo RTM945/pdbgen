@@ -311,6 +311,11 @@ type Stats struct {
 	// LockTime 是拿咨询锁那条语句的耗时（一次往返加上等锁），拿到、没拿到都记；不加锁的 Procedure 不记。
 	LockTime Histogram
 
+	// HookTime 是提交后（或回滚后）执行全部钩子的耗时，没有注册钩子的 Procedure 不记。调用方实际等的时间是
+	// ProcedureTime 加上它。HookPanics 是 panic 的钩子个数（详情在日志里）。
+	HookTime   Histogram
+	HookPanics uint64
+
 	// Pool 是 pgxpool 的统计：连接数、借连接的次数和等待时间等。没有打开时为 nil。
 	Pool *pgxpool.Stat
 }
@@ -327,9 +332,9 @@ type ProcedureStats struct {
 
 // procedureCounters 由执行 Procedure 的各个 goroutine 不加锁地累加、ReadStats 读取，所以是 atomic。
 type procedureCounters struct {
-	committed, busy, timedOut, failed, panicked, unknown atomic.Uint64
+	committed, busy, timedOut, failed, panicked, unknown, hookPanics atomic.Uint64
 
-	procedureTime, lockTime histogram
+	procedureTime, lockTime, hookTime histogram
 }
 
 // ReadStats 返回默认句柄的计数；没有打开时返回零值。
@@ -354,6 +359,8 @@ func (d *DB) Stats() Stats {
 		},
 		ProcedureTime: d.stats.procedureTime.snapshot(),
 		LockTime:      d.stats.lockTime.snapshot(),
+		HookTime:      d.stats.hookTime.snapshot(),
+		HookPanics:    d.stats.hookPanics.Load(),
 
 		Pool: d.pool.Stat(),
 	}

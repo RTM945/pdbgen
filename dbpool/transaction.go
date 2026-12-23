@@ -179,16 +179,18 @@ func (t *transaction) end() {
 }
 
 // runHooks 按注册顺序执行钩子。单个钩子 panic 只记日志，不影响后续钩子，
-// 也不会把已经提交的事务变成失败。
-func runHooks(ctx context.Context, kind string, hooks []func(context.Context)) {
+// 也不会把已经提交的事务变成失败。返回 panic 的个数。
+func runHooks(ctx context.Context, kind string, hooks []func(context.Context)) (panics uint64) {
 	for i, fn := range hooks {
 		func() {
 			defer func() {
 				if r := recover(); r != nil {
+					panics++
 					log().ErrorContext(ctx, "pdbgen: "+kind+" hook panic", "index", i, "panic", r, "stack", string(debug.Stack()))
 				}
 			}()
 			fn(ctx)
 		}()
 	}
+	return panics
 }
