@@ -23,10 +23,10 @@ type Schema struct {
 	PoolMaxConns int32
 	PoolMinConns int32
 
-	// 以秒为单位
-	PoolMaxConnLifetime   int
-	PoolMaxConnIdleTime   int
-	PoolHealthCheckPeriod int
+	// 时间一律是毫秒，名字以 Ms 结尾
+	PoolMaxConnLifetimeMs   int
+	PoolMaxConnIdleTimeMs   int
+	PoolHealthCheckPeriodMs int
 
 	StatementTimeoutMs                int
 	IdleInTransactionSessionTimeoutMs int

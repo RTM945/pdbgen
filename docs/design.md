@@ -247,7 +247,8 @@ b.SetTotal(42)
 
 - **再连别的库**：`dbpool.New(ctx, Config) (*DB, error)` 开一个句柄，`DB` 的 `Procedure` / `WithTx` / `Query` / `Close` / `Stats` 和包级函数一样，各用各的连接池和参数。每个 `pdb.xml` 写一个不同的 `name`（只连一个库可以不写），`Config.Name` 取它；生成器把它生成成包里的常量 `DBName`（文件 `pdb.pdb.go`）。事务和 `Query` 放进 ctx 的连接池都记着自己是哪个库开的，`dbctx.SQLTxFromCtx(ctx, db)` / `ReaderFromCtx(ctx, db)` 按库名取，对不上直接 panic（误用，见 2.7）：否则在 A 库的事务里查 B 库的表，SQL 会发到 A 库上，到运行时才报"表不存在"，同名的表还会读写错。生成的 `GetById` 先取事务、再查缓存，同理。不同库的事务不能嵌套（`ErrNestedTransaction`），也不会一起提交。
 
-- **零值用默认值**：`Config`（以及 `pdb.xml`）里没写的连接池参数沿用 pgx 的默认值（连接串里的 `pool_max_conns` 等参数照常生效），只有写了的才覆盖。负数当没写；`MinConns` 大于 `MaxConns` 时 `Open` 报错。以前没写的属性被当成 0 覆盖上去：`poolHealthCheckPeriod` 没写时 pgx 的后台 goroutine 会 panic，整个进程崩掉；`poolMaxConnLifetime` 没写时连接永不过期。
+- **时间一律是毫秒**：`pdb.xml` 里的时间属性都以 `Ms` 结尾。
+- **零值用默认值**：`Config`（以及 `pdb.xml`）里没写的连接池参数沿用 pgx 的默认值（连接串里的 `pool_max_conns` 等参数照常生效），只有写了的才覆盖。负数当没写；`MinConns` 大于 `MaxConns` 时 `Open` 报错。以前没写的属性被当成 0 覆盖上去：`poolHealthCheckPeriodMs` 没写时 pgx 的后台 goroutine 会 panic，整个进程崩掉；`poolMaxConnLifetimeMs` 没写时连接永不过期。
 - `statementTimeoutMs` / `idleInTransactionSessionTimeoutMs` / `lockTimeoutMs` 拼进 BEGIN：`BEGIN; SET LOCAL statement_timeout = ...; ...`。不带参数的 Exec 走简单协议，一次往返发完，所以**每个事务都有这三个超时**，加不加锁都一样，也不多花往返。不足 1ms 的超时按 1ms 下发（PostgreSQL 里 0 表示不限）。
 - `transactionTimeoutMs` 是客户端预算：一次 `Procedure`（BEGIN 到 COMMIT 前）或一次 `dbpool.Query` 回调的总时长上限。超过时返回 `ErrTimeout`（同时满足 `errors.Is(err, context.DeadlineExceeded)`）；调用方自己的 ctx 到期或被取消时不带 `ErrTimeout`，调用方能分清"服务端慢了"和"客户端走了"。ctx 到期时 pgx 立刻返回、关掉这条连接，并在后台另开一条连接发 CancelRequest，服务端正在跑的语句随之停下（直连实测在 0.1 秒左右）。取消请求**不保证送达**（网络断了、连不上新连接），兜底仍然靠 `statement_timeout`。
 - `serverTransactionTimeoutMs`（`Config.ServerTransactionTimeout`）是服务端的兜底：PG 17+ 的 `transaction_timeout`，和另外三个一起拼进 BEGIN。客户端预算到期后，取消请求没送到时服务端的事务可能还在跑，`statement_timeout` 管不住"每条都不慢、加起来很慢"，也管不住语句之间的空闲；有了它，服务端的事务也有总时长上限。注意：
@@ -497,7 +498,8 @@ ptable.ChatMessageTable.SelectByUidNpcId(ctx, uid, npcId).CreatedAtBetween(from,
 - **生成器**：公共校验挪到 `readxml.Check`，genddl 也用；genbean 不覆盖手写文件；genddl 报出 INVALID、定义不同、在别的表上的同名索引，给已有的表加 identity 时接上序列（第 4 节）。
 - **日志和统计**：只配 `slowSQLMs` 时日志不再带参数，单条和 Batch 限长（3.4）；`Stats` 新增 `HookTime`、`HookPanics`（3.3）。
 - **接口**：`dbctx.Transaction` 的 `AddCachedRecord` 多返回一个 error，新增 `Ended`；业务代码不直接用它。
-- **升级**：重新生成代码（`SetXxx` 的检查在生成代码里）。示例的 `user_red_envelope` 改成 `lock="uid"`。
+- **配置**：连接池的三个时间从秒改成毫秒，属性改名为 `poolMaxConnLifetimeMs` / `poolMaxConnIdleTimeMs` / `poolHealthCheckPeriodMs`。
+- **升级**：`pdb.xml` 里这三个属性改名、值乘 1000（旧名字会报不认识的属性）；重新生成代码（`SetXxx` 的检查在生成代码里）。示例的 `user_red_envelope` 改成 `lock="uid"`。
 
 ### 2026-12-23 `lock` 必须写明；更正超时后服务端的行为；整理已知缺口
 

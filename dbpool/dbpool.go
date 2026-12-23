@@ -95,16 +95,15 @@ const defaultCommitTimeout = 30 * time.Second
 
 // SchemaConfig 取出 pdb.xml 根元素上的运行时参数。没写的属性是 0，表示用默认值（见 Config）。
 func SchemaConfig(s *readxml.Schema) Config {
-	sec := func(n int) time.Duration { return time.Duration(n) * time.Second }
 	ms := func(n int) time.Duration { return time.Duration(n) * time.Millisecond }
 	return Config{
 		URL:                             s.URL,
 		Name:                            s.Name,
 		MaxConns:                        s.PoolMaxConns,
 		MinConns:                        s.PoolMinConns,
-		MaxConnLifetime:                 sec(s.PoolMaxConnLifetime),
-		MaxConnIdleTime:                 sec(s.PoolMaxConnIdleTime),
-		HealthCheckPeriod:               sec(s.PoolHealthCheckPeriod),
+		MaxConnLifetime:                 ms(s.PoolMaxConnLifetimeMs),
+		MaxConnIdleTime:                 ms(s.PoolMaxConnIdleTimeMs),
+		HealthCheckPeriod:               ms(s.PoolHealthCheckPeriodMs),
 		AppName:                         s.AppName,
 		StatementTimeout:                ms(s.StatementTimeoutMs),
 		IdleInTransactionSessionTimeout: ms(s.IdleInTransactionSessionTimeoutMs),
