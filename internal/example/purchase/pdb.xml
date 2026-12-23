@@ -1,0 +1,44 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- 幂等购买的示例。schema 是示例专用的，测试自己建、自己删；
+     改了这里要重新生成：go run ./gen/bean -schema ./internal/example/purchase/pdb.xml -->
+<pdb url="postgres://app:app@127.0.0.1:5432/gamedb?sslmode=disable"
+     schema="pdbgen_purchase_example"
+     statementTimeoutMs="5000" lockTimeoutMs="3000" transactionTimeoutMs="5000">
+    <bean name="Wallet">
+        <variable name="id" type="int64"/>
+        <variable name="uid" type="int64"/>
+        <variable name="coins" type="int64"/>
+    </bean>
+    <table name="wallet" bean="Wallet" lock="uid">
+        <primaryKey variable="id" autoIncrement="true"/>
+        <index variable="uid" unique="true"/>
+    </table>
+
+    <bean name="Item">
+        <variable name="id" type="int64"/>
+        <variable name="uid" type="int64"/>
+        <variable name="itemId" type="int32"/>
+        <variable name="count" type="int64"/>
+    </bean>
+    <table name="item" bean="Item" lock="uid">
+        <primaryKey variable="id" autoIncrement="true"/>
+        <index variable="uid,itemId" unique="true"/>
+    </table>
+
+    <!-- 每个成功的请求一行，和扣币、发道具在同一个事务里写。唯一索引保证一个请求最多成功一次；
+         除了查重要用的参数，还存着重复请求要返回的原始结果（cost、coinsAfter） -->
+    <bean name="PurchaseOrder">
+        <variable name="id" type="int64"/>
+        <variable name="uid" type="int64"/>
+        <variable name="requestId" type="int64"/>
+        <variable name="itemId" type="int32"/>
+        <variable name="count" type="int32"/>
+        <variable name="cost" type="int64"/>
+        <variable name="coinsAfter" type="int64"/>
+        <variable name="createdAt" type="int64"/>
+    </bean>
+    <table name="purchase_order" bean="PurchaseOrder" lock="uid">
+        <primaryKey variable="id" autoIncrement="true"/>
+        <index variable="uid,requestId" unique="true"/>
+    </table>
+</pdb>
