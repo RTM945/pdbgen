@@ -73,7 +73,13 @@ type batchTrace struct {
 }
 
 func (t sqlTracer) TraceQueryStart(ctx context.Context, _ *pgx.Conn, data pgx.TraceQueryStartData) context.Context {
-	return context.WithValue(ctx, queryTraceKey{}, &queryTrace{start: time.Now(), sql: data.SQL, args: data.Args})
+	args := data.Args
+	if len(args) > 0 {
+		if _, ok := args[0].(pgx.QueryExecMode); ok { // pgx 的选项，不是 $1
+			args = args[1:]
+		}
+	}
+	return context.WithValue(ctx, queryTraceKey{}, &queryTrace{start: time.Now(), sql: data.SQL, args: args})
 }
 
 func (t sqlTracer) TraceQueryEnd(ctx context.Context, _ *pgx.Conn, data pgx.TraceQueryEndData) {

@@ -17,48 +17,29 @@ import (
 // 单 bigint 和双 int32 是 PostgreSQL 里两个互不重叠的 key 空间，key 的含义由调用方决定；
 // pdb.xml 里声明了 lock 的表，行的修改要持有 bigint 形式的那把锁（docs/design.md 2.8）。
 type LockSpec struct {
-	try  bool
-	args []any // nil 表示不加锁
+	// sql 是拿锁的语句，空表示不加锁。拿到了返回一行；try 锁没拿到时没有行。
+	sql  string
+	args []any
 }
 
 // TryAdvisoryLock 单 bigint 的 try 锁，拿不到返回 ErrAdvisoryLockNotAcquired。
-func TryAdvisoryLock(key int64) LockSpec { return LockSpec{try: true, args: []any{key}} }
+func TryAdvisoryLock(key int64) LockSpec {
+	return LockSpec{"SELECT 1 WHERE pg_try_advisory_xact_lock($1)", []any{key}}
+}
 
 // AdvisoryLock 单 bigint 的阻塞锁，等待时间受 lock_timeout 限制；等超时也返回 ErrAdvisoryLockNotAcquired。
-func AdvisoryLock(key int64) LockSpec { return LockSpec{args: []any{key}} }
+func AdvisoryLock(key int64) LockSpec {
+	return LockSpec{"SELECT pg_advisory_xact_lock($1)", []any{key}}
+}
 
 // TryAdvisoryLock2 双 int32 的 try 锁。
-func TryAdvisoryLock2(ns, id int32) LockSpec { return LockSpec{try: true, args: []any{ns, id}} }
+func TryAdvisoryLock2(ns, id int32) LockSpec {
+	return LockSpec{"SELECT 1 WHERE pg_try_advisory_xact_lock($1, $2)", []any{ns, id}}
+}
 
 // AdvisoryLock2 双 int32 的阻塞锁。
-func AdvisoryLock2(ns, id int32) LockSpec { return LockSpec{args: []any{ns, id}} }
-
-// acquire 只由 DB.acquire 调用，l 不是零值。
-func (l LockSpec) acquire(ctx context.Context, tx dbctx.SQLTx) error {
-	fn := "pg_advisory_xact_lock"
-	if l.try {
-		fn = "pg_try_advisory_xact_lock"
-	}
-	query := "SELECT " + fn + "($1)"
-	if len(l.args) == 2 {
-		query = "SELECT " + fn + "($1, $2)"
-	}
-	if !l.try {
-		_, err := tx.Exec(ctx, query, l.args...)
-		if pgErr, ok := errors.AsType[*pgconn.PgError](err); ok && pgErr.Code == "55P03" {
-			// 等到 lock_timeout 还没拿到：和 try 锁拿不到是同一个"忙"信号
-			return fmt.Errorf("%w: %w", ErrAdvisoryLockNotAcquired, err)
-		}
-		return err
-	}
-	var locked bool
-	if err := tx.QueryRow(ctx, query, l.args...).Scan(&locked); err != nil {
-		return err
-	}
-	if !locked {
-		return ErrAdvisoryLockNotAcquired
-	}
-	return nil
+func AdvisoryLock2(ns, id int32) LockSpec {
+	return LockSpec{"SELECT pg_advisory_xact_lock($1, $2)", []any{ns, id}}
 }
 
 // bigint 返回单 bigint 形式的锁的 key；双 int32 形式和不加锁时 ok 为 false。
@@ -89,7 +70,7 @@ func (d *DB) WithTx(ctx context.Context, fn func(context.Context) error) error {
 	return d.Procedure(ctx, ProcedureOptions{}, fn)
 }
 
-// Procedure 是事务的唯一入口：BEGIN（带超时）→ 咨询锁 → fn → flush → COMMIT。
+// Procedure 是事务的唯一入口：BEGIN（带超时）和咨询锁（一次往返）→ fn → flush → COMMIT。
 //
 //   - fn 返回错误、fn 里的 SQL 出错（生成代码的查询、Insert）、flush 失败时回滚，把错误返回给调用方；
 //     fn panic 时回滚后原样重抛；fn 调用 runtime.Goexit（测试里的 t.Fatal）也回滚。
@@ -124,15 +105,14 @@ func (d *DB) procedure(ctx context.Context, opts ProcedureOptions, fn func(conte
 	// 钩子在事务之外执行：保留调用方的值，去掉取消和超时——事务预算不应该把提交后的发包打死。
 	hookCtx := context.WithoutCancel(ctx)
 
-	start := time.Now()
-	tx, err := d.pool.BeginTx(ctx, pgx.TxOptions{BeginQuery: d.beginSQL})
+	// 加锁在 fn 之前，单独一条语句：READ COMMITTED 下 fn 里每条查询各拿新的快照，等锁期间别人提交的都看得到
+	tx, err := d.begin(ctx, opts.Lock)
 	if err != nil {
-		d.stats.procedureTime.observe(time.Since(start))
+		d.finished(tx)
 		return d.failed(ctx, err)
 	}
 	txn := newTransaction(tx)
-	txn.dbName, txn.start = d.name, start
-	// 加锁在 fn 之前：fn 里登记的行，都是持有这把锁之后读出来的
+	txn.dbName = d.name
 	txn.lockKey, txn.locked = opts.Lock.bigint()
 	ctx = dbctx.WithTransaction(ctx, txn)
 
@@ -156,9 +136,7 @@ func (d *DB) procedure(ctx context.Context, opts ProcedureOptions, fn func(conte
 		}
 	}()
 
-	if err = d.acquire(ctx, opts.Lock, txn.SQLTx()); err == nil {
-		err = fn(ctx)
-	}
+	err = fn(ctx)
 	// 协作式的预算：框架不会打断 fn，fn 返回之后、COMMIT 发出去之前各看一次 ctx，到期或者取消了就不提交。
 	// 只靠 SQL 报错不够：fn 可能没理会到期，之后又没有要 flush 的修改。
 	if err == nil {
@@ -180,7 +158,7 @@ func (d *DB) procedure(ctx context.Context, opts ProcedureOptions, fn func(conte
 	ended = true
 	rolledBack := notCommitted(err)
 	if !rolledBack { // 那种情况由下面的 rollback 记
-		d.stats.procedureTime.observe(time.Since(start))
+		d.finished(tx)
 	}
 	switch {
 	case err == nil:
@@ -199,21 +177,10 @@ func (d *DB) procedure(ctx context.Context, opts ProcedureOptions, fn func(conte
 	}
 }
 
-// acquire 拿咨询锁，并记下耗时（Stats.LockTime）。
-func (d *DB) acquire(ctx context.Context, lock LockSpec, tx dbctx.SQLTx) error {
-	if lock.args == nil {
-		return nil
-	}
-	start := time.Now()
-	err := lock.acquire(ctx, tx)
-	d.stats.lockTime.observe(time.Since(start))
-	return err
-}
-
 // commit 发 COMMIT 并等结果。COMMIT 不受预算限制：一旦发出去就要等到结果——ctx 到期时 pgx 会断开连接，
 // 而 COMMIT 可能已经在 PG 上执行完了，客户端就不知道到底提交没有，重试会重复发放。
 // 但也不能无限等：网络半断时 pgx 会一直等到 TCP 超时。超过 commitTimeout 按结果不确定处理。
-func (d *DB) commit(ctx context.Context, tx pgx.Tx) error {
+func (d *DB) commit(ctx context.Context, tx interface{ Commit(context.Context) error }) error {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), d.commitTimeout)
 	defer cancel()
 	return tx.Commit(ctx)
@@ -233,13 +200,25 @@ func notCommitted(err error) bool {
 }
 
 // rollback 恢复内存对象，回滚 SQL 事务，再执行 AfterRollback 钩子。
-func (d *DB) rollback(hookCtx context.Context, tx pgx.Tx, txn *transaction) {
+func (d *DB) rollback(hookCtx context.Context, tx *sqlTx, txn *transaction) {
 	txn.rollback()
-	ctx, cancel := context.WithTimeout(hookCtx, d.commitTimeout)
-	defer cancel()
-	_ = tx.Rollback(ctx) // 连接断了或者等超时也没关系：连接会被关掉，服务端随之回滚
-	d.stats.procedureTime.observe(time.Since(txn.start))
+	d.rollbackSQL(hookCtx, tx)
+	d.finished(tx)
 	d.runHooks(hookCtx, "after-rollback", txn.afterRollback)
+}
+
+// rollbackSQL 回滚 SQL 事务，和 COMMIT 一样不受预算和取消的影响、最多等 commitTimeout。
+func (d *DB) rollbackSQL(ctx context.Context, tx *sqlTx) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), d.commitTimeout)
+	defer cancel()
+	tx.Rollback(ctx)
+}
+
+// finished 在 SQL 事务结束、钩子执行之前记下耗时和交互次数。
+func (d *DB) finished(tx *sqlTx) {
+	d.stats.procedureTime.observe(time.Since(tx.start))
+	d.stats.dbCalls.Add(uint64(tx.calls))
+	d.stats.statements.Add(uint64(tx.statements))
 }
 
 // runHooks 执行钩子，记下耗时和 panic 的个数。

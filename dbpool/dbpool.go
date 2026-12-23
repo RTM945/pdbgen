@@ -307,8 +307,18 @@ type Stats struct {
 	// 不管什么结果都记一次，所以它的 Count 等于 Procedures 各项之和。
 	ProcedureTime Histogram
 
-	// LockTime 是拿咨询锁那条语句的耗时（一次往返加上等锁），拿到、没拿到都记；不加锁的 Procedure 不记。
+	// LockTime 是加锁的 Procedure 发出 BEGIN 和拿锁的语句、等到结果的耗时（一次往返加上等锁），
+	// 拿到、没拿到都记；不加锁的 Procedure 不记。
 	LockTime Histogram
+
+	// DBCalls 是所有 Procedure 和数据库逻辑交互的次数：发一次、等一次结果算一次。一条语句是一次，一个 Batch
+	// 不管几条也是一次；BEGIN（带着加锁）、COMMIT、ROLLBACK 各算一次。通常等于网络往返次数，但有两样不算在内：
+	// 连接空闲超过 1 秒时 pgxpool 借出前的一次 ping，和大结果、大 Batch 分成的多个包。
+	//
+	// Statements 是其中业务的 SQL 条数，不含事务控制和加锁。两个都除以 ProcedureTime.Count 是每次的平均数：
+	// 都很大，说明在循环里逐条查、逐条插；DBCalls 小、Statements 大，说明已经合并成 Batch 了。
+	DBCalls    uint64
+	Statements uint64
 
 	// HookTime 是提交后（或回滚后）执行全部钩子的耗时，没有注册钩子的 Procedure 不记。调用方实际等的时间是
 	// ProcedureTime 加上它。HookPanics 是 panic 的钩子个数（详情在日志里）。
@@ -331,7 +341,7 @@ type ProcedureStats struct {
 
 // procedureCounters 由执行 Procedure 的各个 goroutine 不加锁地累加、ReadStats 读取，所以是 atomic。
 type procedureCounters struct {
-	committed, busy, timedOut, failed, panicked, unknown, hookPanics atomic.Uint64
+	committed, busy, timedOut, failed, panicked, unknown, hookPanics, dbCalls, statements atomic.Uint64
 
 	procedureTime, lockTime, hookTime histogram
 }
@@ -358,6 +368,8 @@ func (d *DB) Stats() Stats {
 		},
 		ProcedureTime: d.stats.procedureTime.snapshot(),
 		LockTime:      d.stats.lockTime.snapshot(),
+		DBCalls:       d.stats.dbCalls.Load(),
+		Statements:    d.stats.statements.Load(),
 		HookTime:      d.stats.hookTime.snapshot(),
 		HookPanics:    d.stats.hookPanics.Load(),
 
