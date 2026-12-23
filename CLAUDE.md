@@ -57,7 +57,7 @@ pdb.xml ──readxml──┬─> gen/ddl  连库内省 → CREATE/ALTER DDL（
 - 复合索引用逗号分隔写在 `index` 的 `variable` 上（`uid,actId`）。**unique 索引生成单行查询 `GetByXxx`，非 unique 索引生成列表查询 `ListByXxx`**，主键固定是 `GetById`。改 `unique` 会改变生成的 API 形态。
 - 范围、排序、LIMIT 查询用 Select 链：`XxxTable.SelectByUid(ctx, uid).WhereSeq(">", since).OrderBySeq().Desc().Limit(n).List()`（`First()` 取一行），入口和每一步的类型按主键和普通索引的前缀生成，只带合法的下一步，写错的链编不过（`ptable/select_misuse_test.go`）；运算符写错、`Where` 和 `And` 同一边才在运行时 panic。实现在 `dbctx/select.go`，生成器里是 `selectEntry`。pdb.xml 不写查询，更复杂的照旧手写进 `ext_*.go`。带 LIMIT 时本事务有这张表还没落库的删除会 panic（`dbctx.CheckNoPendingDelete`）。规则见 [docs/design.md](docs/design.md) 第 4 节。
 - 部分索引：`<index variable="uid" where="state=0, flag=true" method="PendingByUid"/>` 生成 `ListPendingByUid`（unique 时 `Get` 前缀），`variable` 可省（索引建在主键上，查询无参数）。`where` 只支持 bool 和整数列，常量写进 SQL 而不是 `$n` 参数（否则规划器用不上部分索引）。规则见 [docs/design.md](docs/design.md) 第 4 节。
-- `<table lock="uid">`：每一行由 key 等于这一列的值的 bigint 咨询锁保护，生成的实体实现 `dbctx.Owned`，事务没持有这把锁时查出来的行只读（`SetXxx` / `Delete` panic）。归某个玩家的表都应该写，规则见 design.md 2.8。
+- `<table lock="uid">`：每一行由 key 等于这一列的值的 bigint 咨询锁保护，生成的实体实现 `dbctx.Owned`，事务没持有这把锁时查出来的行只读（`SetXxx` / `Delete` panic）。普通表必须写明：归某个玩家的写锁的列，不归哪把锁管的写 `lock="none"`，都不写时 genbean 报错；分区表不写。规则见 design.md 2.8。
 - 分区的只追加表：`<partition variable="createdAt" days="30"/>`（可选 `start`），分区列是 int64、约定存 **unix 秒**，`days` 天一个分区，接着库里已有的分区往后切。主键可以写几列、必须含分区列、不能自增；插入后不能改、不能删；没给分区列等值的查询必须给范围（Select 链的 `CreatedAtBetween(from, to)`、`ListByXxx` 末尾的两个参数），漏写编不过，写反或者不是 unix 秒时 panic（`dbctx.CheckPartitionRange`）。一次插几行用 `InsertAll`（一次往返）。genddl 只建父表，分区由服务调 `XxxTable.CreatePartitions(ctx, from, to)` 建（`dbctx/partition.go`）。模板是 `appendTemplate`，查询和 Select 链两段（`queriesTemplate` / `selectsTemplate`）和普通表共用。规则见 [docs/design.md](docs/design.md) 4.1。
 - 其他表的主键必须是 `int64` 且 `autoIncrement="true"`：不出现在 INSERT 的字段列表里，靠 `RETURNING id` 回填，也不参与 UPDATE。`primaryKey` 的 `start` / `step` 生成 `START WITH` / `INCREMENT BY`；只影响 identity 首次创建，已存在的 identity 不会被自动修改。
 - SQL 里的表名带 schema（`"public"."user_mail"`，`schema` 属性默认 `public`），和 DDL 建表的位置一致，不依赖连接的 search_path。`TableName()` 仍然是不带 schema 的表名（身份表的 key、日志和错误信息）。
@@ -96,7 +96,7 @@ pdb.xml ──readxml──┬─> gen/ddl  连库内省 → CREATE/ALTER DDL（
 `dbpool.Procedure(ctx, ProcedureOptions{Lock, Timeout}, fn)` 是事务的唯一入口（`WithTx` 是不加锁的简写）：拒绝嵌套 → 取当前连接池（没打开返回 `ErrNotOpen`）→ 加预算（`context.WithTimeoutCause(..., ErrTimeout)`）→ `BEGIN` 带上配了的 `SET LOCAL` 超时 → 创建事务放进 ctx → 拿咨询锁 → 执行 `fn` → flush → COMMIT，提交成功后执行 AfterCommit。结构和 goxdb 的 `once()` 相同：正常路径在函数体里走完，`ended` 置位；defer 只处理没走到结尾的情况（abort、panic、`runtime.Goexit`），一律回滚（恢复内存 → ROLLBACK → AfterRollback）。`d.failed` 给没提交的结果计数，并给预算到期造成的错误套上 `ErrTimeout`。
 
 - `statement_timeout` / `idle_in_transaction_session_timeout` / `lock_timeout` 拼进 BEGIN（不带参数的 Exec 走简单协议，多条语句一次往返），所有事务都生效。
-- `transactionTimeoutMs` 是客户端预算，同时管 `Procedure` 和 `dbpool.Query` 回调，超过返回 `ErrTimeout`（调用方自己取消、到期时不带它，见 `overBudget`）。pgx 在 ctx 到期时只断开连接、不发 CancelRequest，服务端靠 `statement_timeout` 停下；`Query` 没有事务，服务端上限要用角色级 `statement_timeout`。`serverTransactionTimeoutMs`（PG 17+，默认 0 不下发）把 `transaction_timeout` 也拼进 BEGIN 给服务端兜底，超时是断开会话，所以必须大于 `transactionTimeoutMs`（`poolConfig` 校验）。COMMIT 用 `context.WithoutCancel(ctx)`：一旦发出去就必须等到结果，避免"不知道到底提交没有"导致重试重复发放；但最多等 `commitTimeoutMs`（默认 30s），等不到返回 `ErrCommitUnknown`，不回滚内存也不跑钩子。
+- `transactionTimeoutMs` 是客户端预算，同时管 `Procedure` 和 `dbpool.Query` 回调，超过返回 `ErrTimeout`（调用方自己取消、到期时不带它，见 `overBudget`）。ctx 到期时 pgx 关掉连接，并在后台发 CancelRequest 让服务端的语句停下（`TestTimeoutCancelsServerStatement` 守着），但不保证送达，兜底靠 `statement_timeout`；`Query` 没有事务，兜底要用角色级 `statement_timeout`。`serverTransactionTimeoutMs`（PG 17+，默认 0 不下发）把 `transaction_timeout` 也拼进 BEGIN 给服务端兜底，超时是断开会话，所以必须大于 `transactionTimeoutMs`（`poolConfig` 校验）。COMMIT 用 `context.WithoutCancel(ctx)`：一旦发出去就必须等到结果，避免"不知道到底提交没有"导致重试重复发放；但最多等 `commitTimeoutMs`（默认 30s），等不到返回 `ErrCommitUnknown`，不回滚内存也不跑钩子。
 - 锁用 `ProcedureOptions.Lock` 指定：`TryAdvisoryLock(key)` / `TryAdvisoryLock2(ns, id)` 拿不到返回 `ErrAdvisoryLockNotAcquired`；`AdvisoryLock(key)` / `AdvisoryLock2(ns, id)` 会阻塞等待（受 `lock_timeout` 限制，等超时同样返回 `ErrAdvisoryLockNotAcquired`）。try 锁失败是正常的"玩家忙"信号，业务直接返回稍后再试，不要在请求内退避重试；框架也不自动重试。key 的语义框架不关心，bigint 形式约定只给 uid 用。
 - 这套锁是用来替代 `SELECT ... FOR UPDATE` 做玩家级串行的（README 有说明：玩家请求用 try 版，GM/RPC 写请求用阻塞版，只读请求走非事务的 `Query`）。
 - 包级函数用默认句柄：`dbpool.Open(ctx, Config)` / `dbpool.Init(ctx, schema)`（= `Open(ctx, SchemaConfig(schema))`）打开，打开后的参数在 `DB` 里只读，默认句柄存在 `active`（atomic）。再连别的库用 `dbpool.New` 开句柄，方法和包级函数同名；每个库的 `pdb.xml` 写不同的 `name`，生成成包里的 `DBName`，`dbctx.SQLTxFromCtx` / `ReaderFromCtx` 按它检查 ctx 里的事务、连接池是不是这个库的（design.md 第 3 节）。已经打开时再开返回 `ErrAlreadyOpen`。`Config` 的零值字段用 pgx 的默认值，只覆盖写了的。`Close` 必须排在服务优雅关闭**之后**，否则会把在途请求打死在半路；之后可以再 `Open`（测试里的 `reopen` 就是这样换配置的）。`DefaultQueryExecMode` 是 `pgx.QueryExecModeExec`（extended protocol、不缓存 prepared statement），配合 pgBouncer 的 transaction pooling。
@@ -115,10 +115,7 @@ pdb.xml ──readxml──┬─> gen/ddl  连库内省 → CREATE/ALTER DDL（
 
 ## 已知缺口
 
-- 只有事务级回滚；嵌套事务直接拒绝，savepoint / 部分回滚没有实现。框架不自动重试。
-- 咨询锁的 bigint key 空间只有一个，约定只给 uid 用；其他业务锁用双 int32 形式。
-- `dbpool.Query` 只有客户端预算，服务端上限要靠角色级 `statement_timeout`。
-- 没写 `lock` 的表，行归哪把锁只靠约定：持有 A 的锁去改 B 的行不拦（design.md 2.8、第 5 节）。
+见 design.md 第 5 节。有意不做的（部分回滚、自动重试、一个事务多把锁）在 2.7，不算缺口。
 
 ## 参考实现
 

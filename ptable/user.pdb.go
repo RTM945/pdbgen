@@ -22,8 +22,12 @@ type User struct {
 	loaded   bool   // 对应数据库里的一行：查出来的，或者 Insert 过的
 	deleted  bool   // 标记了删除，提交前 flush 成 DELETE
 	detached bool   // 脱离了事务：SetXxx / Delete 会 panic
+	foreign  bool   // 当前事务没有持有保护这一行的锁（id 的值）：SetXxx / Delete 会 panic
 	dirty    uint64 // 改过、还没落库的列，第 i 位对应 updateColumnsUser[i]
 }
+
+// User 的每一行由 key 等于 id 的 bigint 咨询锁保护（pdb.xml 的 lock），修改要持有它。
+var _ dbctx.Owned = (*User)(nil)
 
 const (
 	dirtyUserName        uint64 = 1 << 0
@@ -57,6 +61,9 @@ func (o *User) SetName(v string) {
 	if o.detached {
 		dbctx.PanicDetached(o)
 	}
+	if o.foreign {
+		dbctx.PanicForeign(o)
+	}
 	if o.name != v {
 		o.name = v
 		o.dirty |= dirtyUserName
@@ -70,6 +77,9 @@ func (o *User) LastLoginAt() int64 {
 func (o *User) SetLastLoginAt(v int64) {
 	if o.detached {
 		dbctx.PanicDetached(o)
+	}
+	if o.foreign {
+		dbctx.PanicForeign(o)
 	}
 	if o.lastLoginAt != v {
 		o.lastLoginAt = v
@@ -85,6 +95,9 @@ func (o *User) SetCreatedAt(v int64) {
 	if o.detached {
 		dbctx.PanicDetached(o)
 	}
+	if o.foreign {
+		dbctx.PanicForeign(o)
+	}
 	if o.createdAt != v {
 		o.createdAt = v
 		o.dirty |= dirtyUserCreatedAt
@@ -99,6 +112,9 @@ func (o *User) SetToken(v string) {
 	if o.detached {
 		dbctx.PanicDetached(o)
 	}
+	if o.foreign {
+		dbctx.PanicForeign(o)
+	}
 	if o.token != v {
 		o.token = v
 		o.dirty |= dirtyUserToken
@@ -109,6 +125,9 @@ func (o *User) SetToken(v string) {
 func (o *User) Delete() {
 	if o.detached {
 		dbctx.PanicDetached(o)
+	}
+	if o.foreign {
+		dbctx.PanicForeign(o)
 	}
 	if o.loaded {
 		o.deleted = true
@@ -132,6 +151,12 @@ func (o *User) Detach() {
 		o.detached = true
 	}
 }
+
+// 以下实现 dbctx.Owned。
+
+func (o *User) LockKey() (string, int64) { return "id", o.id }
+
+func (o *User) MarkForeign() { o.foreign = true }
 
 func (o *User) DirtyColumns() uint64 {
 	if !o.loaded || o.deleted {

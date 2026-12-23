@@ -26,7 +26,7 @@ func TestLoadSchemaRepoFile(t *testing.T) {
 		if tb.Line == 0 || tb.PrimaryKey == nil || tb.PrimaryKey.Line <= tb.Line {
 			t.Fatalf("table %s 的行号不对: %+v", tb.Name, tb)
 		}
-		if want := map[string]string{"user_mail": "uid"}[tb.Name]; tb.Lock != want {
+		if want := map[string]string{"user": "id", "user_red_envelope": NoLock, "user_mail": "uid", "user_gm_mail": NoLock}[tb.Name]; tb.Lock != want {
 			t.Fatalf("table %s 的 lock 应该是 %q，实际 %q", tb.Name, want, tb.Lock)
 		}
 	}

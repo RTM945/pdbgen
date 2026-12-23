@@ -72,7 +72,7 @@ type Config struct {
 	TransactionTimeout time.Duration
 
 	// ServerTransactionTimeout 是拼进 BEGIN 的服务端 transaction_timeout（PG 17+），客户端预算到期后
-	// 管住服务端还在跑的事务；超时时服务端断开整个会话。0 不下发，PG 17 之前的库必须是 0。
+	// 取消请求没送到时，管住服务端还在跑的事务；超时时服务端断开整个会话。0 不下发，PG 17 之前的库必须是 0。
 	// 配了就必须大于 TransactionTimeout，保证调用方先拿到 ErrTimeout。
 	ServerTransactionTimeout time.Duration
 
@@ -252,7 +252,8 @@ func (d *DB) Close() { d.pool.Close() }
 //
 // 回调里 SQL 出错时，Query 返回这个错误（回调不需要逐个检查）；回调自己的 panic 原样上抛。
 // 这里没有事务，SET LOCAL 管不到；回调受 TransactionTimeout 限制（超过返回 ErrTimeout），
-// 服务端的上限要靠角色级的 statement_timeout / transaction_timeout（见 docs/design.md）。
+// 到期时 pgx 会发取消请求让服务端停下，但不保证送达，
+// 兜底要靠角色级的 statement_timeout / transaction_timeout（见 docs/design.md）。
 func Query(ctx context.Context, fn func(context.Context) error) error {
 	d := active.Load()
 	if d == nil {

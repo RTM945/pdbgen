@@ -158,3 +158,34 @@ func TestEarliest(t *testing.T) {
 		}
 	}
 }
+
+// TestTimeoutCancelsServerStatement 客户端预算到期后 pgx 在后台发 CancelRequest，服务端的语句跟着停：
+// Query 没有 SET LOCAL，这里也没有别的服务端超时。
+func TestTimeoutCancelsServerStatement(t *testing.T) {
+	setupTestDB(t)
+	reopen(t, func(c *Config) { c.TransactionTimeout = 300 * time.Millisecond })
+
+	err := Query(t.Context(), func(ctx context.Context) error {
+		var n int
+		return dbctx.ReaderFromCtx(ctx, ptable.DBName).QueryRow(ctx, "SELECT 1 FROM pg_sleep(20) /* cancel probe */").Scan(&n)
+	})
+	if !errors.Is(err, ErrTimeout) {
+		t.Fatalf("期望 ErrTimeout，实际 %v", err)
+	}
+	// 直接用连接池查：上面的预算太短，不适合用来轮询
+	const running = `SELECT count(*) FROM pg_stat_activity WHERE state = 'active' AND query LIKE '%/* cancel probe */' AND pid <> pg_backend_pid()`
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		var n int
+		if err := active.Load().pool.QueryRow(t.Context(), running).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		if n == 0 {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("超时 5 秒后服务端还在跑这条语句")
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}

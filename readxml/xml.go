@@ -38,7 +38,7 @@ type Schema struct {
 	TransactionTimeoutMs int
 
 	// ServerTransactionTimeoutMs 是服务端的 transaction_timeout（PG 17+），拼进 BEGIN 兜底：
-	// 客户端预算到期后 pgx 只断开本地连接，服务端的事务要靠它结束。超时时服务端断开整个会话（FATAL）。
+	// 客户端预算到期后 pgx 会断开连接、发取消请求，但不保证送达，送不到时服务端的事务靠它结束。超时时服务端断开整个会话（FATAL）。
 	// 0 不下发（PG 17 之前的库没有这个参数，下发了每个事务都会失败）；配了就必须大于 TransactionTimeoutMs。
 	ServerTransactionTimeoutMs int
 
@@ -68,11 +68,15 @@ type Variable struct {
 	Line int
 }
 
+// NoLock 是 lock 属性的一个值：这张表的行不归哪把锁管，框架不检查。
+const NoLock = "none"
+
 type Table struct {
 	Name string
 	Bean string
 	// Lock 是保护每一行的锁所在的列（bean 里的 int64 变量，比如 uid）：行的修改要持有
-	// key 等于这一列的值的 bigint 咨询锁，没持有时这一行只读。空表示不检查。见 docs/design.md 2.8。
+	// key 等于这一列的值的 bigint 咨询锁，没持有时这一行只读。不归哪把锁管的表写 NoLock。
+	// 空表示没写：普通表必须写明，genbean 报错；分区表只追加，不写。见 docs/design.md 2.8。
 	Lock       string
 	PrimaryKey *PrimaryKey
 	Indexes    []Index

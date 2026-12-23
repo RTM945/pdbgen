@@ -8,7 +8,8 @@
         <variable name="text" type="string"/>
         <variable name="embedding" type="vector(3)"/>
     </bean>
-    <table name="user_memory" bean="UserMemory">
+    <!-- 写 none 是因为测试在不加锁的事务里改它；归玩家的表应该写 lock="uid" -->
+    <table name="user_memory" bean="UserMemory" lock="none">
         <primaryKey variable="id" autoIncrement="true"/>
         <index variable="uid"/>
     </table>

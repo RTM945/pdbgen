@@ -428,7 +428,14 @@ func buildTableGen(schema *readxml.Schema, table readxml.Table) (tableGen, error
 	}
 
 	// lock 列的值是保护这一行的 bigint 咨询锁的 key（docs/design.md 2.8），所以必须是 int64。
-	if table.Lock != "" {
+	// 必须写明：玩家的表漏写了 lock，并发时会静默丢更新。分区表只追加，没有这个问题。
+	switch table.Lock {
+	case "":
+		if table.Partition == nil {
+			fail(table.Line, "missing lock: write lock=\"uid\" (the int64 column whose value is the advisory lock key of the row), or lock=%q if no lock protects the rows", readxml.NoLock)
+		}
+	case readxml.NoLock:
+	default:
 		f, ok := fields[table.Lock]
 		switch {
 		case !ok:
