@@ -13,19 +13,20 @@ import (
 )
 
 func TestBuildBeginSQL(t *testing.T) {
-	if got := buildBeginSQL(0, 0, 0, 0); got != "BEGIN" {
+	const begin = "BEGIN ISOLATION LEVEL READ COMMITTED"
+	if got := buildBeginSQL(0, 0, 0, 0); got != begin {
 		t.Fatalf("没配超时时只有 BEGIN，实际 %q", got)
 	}
-	want := "BEGIN; SET LOCAL statement_timeout = 5000; SET LOCAL lock_timeout = 1000"
+	want := begin + "; SET LOCAL statement_timeout = 5000; SET LOCAL lock_timeout = 1000"
 	if got := buildBeginSQL(5*time.Second, 0, time.Second, 0); got != want {
 		t.Fatalf("期望 %q，实际 %q", want, got)
 	}
 	// 不足 1ms 的超时向上取整：PostgreSQL 里 0 表示不限
-	want = "BEGIN; SET LOCAL idle_in_transaction_session_timeout = 1"
+	want = begin + "; SET LOCAL idle_in_transaction_session_timeout = 1"
 	if got := buildBeginSQL(0, 300*time.Microsecond, 0, 0); got != want {
 		t.Fatalf("期望 %q，实际 %q", want, got)
 	}
-	want = "BEGIN; SET LOCAL transaction_timeout = 8000"
+	want = begin + "; SET LOCAL transaction_timeout = 8000"
 	if got := buildBeginSQL(0, 0, 0, 8*time.Second); got != want {
 		t.Fatalf("期望 %q，实际 %q", want, got)
 	}
