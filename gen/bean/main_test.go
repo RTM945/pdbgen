@@ -191,9 +191,9 @@ func TestBuildTableGenRejects(t *testing.T) {
 		{"相同的部分索引", probeSchema([]readxml.Variable{flag},
 			readxml.Index{Where: "on=true", Method: "On"}, readxml.Index{Where: "on = true", Method: "On2"}), "repeats the primary key or another index"},
 		{"部分索引方法名重复", probeSchema([]readxml.Variable{flag},
-			readxml.Index{Where: "on=true", Method: "On"}, readxml.Index{Where: "on=false", Method: "On", Name: "idx_off"}), "is already used by another query"},
+			readxml.Index{Where: "on=true", Method: "On"}, readxml.Index{Where: "on=false", Method: "On", Name: "idx_off"}), "is declared twice"},
 		{"部分索引方法名和普通索引重复", probeSchema([]readxml.Variable{str, flag},
-			readxml.Index{Variable: "name"}, readxml.Index{Where: "on=true", Method: "ByName"}), "is already used by another query"},
+			readxml.Index{Variable: "name"}, readxml.Index{Where: "on=true", Method: "ByName"}), "is declared twice"},
 		{"lock 列不存在", withLock(probeSchema([]readxml.Variable{str}), "uid"), "is not in the bean"},
 		{"lock 列不是 int64", withLock(probeSchema([]readxml.Variable{str}), "name"), "must be int64"},
 		{"和 foreign 字段同名", probeSchema([]readxml.Variable{{Name: "foreign", Type: "bool"}}), "is used inside the generated code"},
@@ -201,6 +201,10 @@ func TestBuildTableGenRejects(t *testing.T) {
 		{"Select 入口方法名重复", probeSchema([]readxml.Variable{
 			{Name: "uid", Type: "int64"}, {Name: "x", Type: "int64"}, {Name: "y", Type: "int64"}, {Name: "z", Type: "int64"}, {Name: "uidX", Type: "int64"},
 		}, readxml.Index{Variable: "uid, x, y"}, readxml.Index{Variable: "uidX, z"}), "SelectByUidX"},
+		{"和导入的包同名", probeSchema([]readxml.Variable{{Name: "dbctx", Type: "int64"}}), "is used inside the generated code"},
+		{"bean 是 Go 关键字", withBean(probeSchema([]readxml.Variable{str}), "type"), `internal type name "type"`},
+		{"bean 是内置类型", withBean(probeSchema([]readxml.Variable{str}), "String"), `internal type name "string"`},
+		{"bean 是导入的包", withBean(probeSchema([]readxml.Variable{str}), "Context"), `internal type name "context"`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			_, err := generateAll(tc.schema)
@@ -218,6 +222,11 @@ func TestCheckTablesRejectsSharedBean(t *testing.T) {
 	if errs := checkTables(s); len(errs) != 1 || !strings.Contains(errs[0], "a bean can only be used by one table") {
 		t.Fatalf("期望拒绝共用 bean，实际: %v", errs)
 	}
+}
+
+func withBean(s *readxml.Schema, name string) *readxml.Schema {
+	s.Beans[0].Name, s.Tables[0].Bean = name, name
+	return s
 }
 
 func withLock(s *readxml.Schema, lock string) *readxml.Schema {

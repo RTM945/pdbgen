@@ -15,7 +15,7 @@ import (
 )
 
 // writeFiles 把生成的文件写进 dir：内容没变的不写（不动修改时间，也不触发重新编译），
-// 不再需要的生成文件删掉——表从 pdb.xml 里删了，或者文件名的规则变了（以前是 <表名>.go）。
+// 不再需要的生成文件删掉（表从 pdb.xml 里删了）。
 // 只删第一行是 header 的 .go 文件，手写的文件不碰；要写的文件名被手写文件占着时报错，一个文件都不写。
 func writeFiles(dir string, files map[string][]byte, log io.Writer) error {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
