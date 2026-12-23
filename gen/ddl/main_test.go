@@ -302,7 +302,7 @@ func TestCheckNames(t *testing.T) {
 // TestGenerateAgainstDatabase 在真实 PG 的临时 schema 里跑一遍完整的流程：建表、再跑一遍什么都不用做、
 // 加列加索引、定义对不上时报错。PDBGEN_REQUIRE_DB=1 时连不上库直接失败。
 func TestGenerateAgainstDatabase(t *testing.T) {
-	base, err := readxml.LoadSchema("../../pdb.xml")
+	base, err := readxml.LoadSchema("../../internal/example/pdb.xml")
 	if err != nil {
 		t.Fatal(err)
 	}

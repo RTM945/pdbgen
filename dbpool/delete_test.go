@@ -6,7 +6,7 @@ import (
 	"testing"
 	"time"
 
-	"pdbgen/ptable"
+	"pdbgen/internal/example/ptable"
 )
 
 func getRedEnvelopeID(t *testing.T, ctx context.Context, uid int64, actId int32) int64 {

@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	"pdbgen/ptable"
+	"pdbgen/internal/example/ptable"
 	"pdbgen/readxml"
 )
 
@@ -22,7 +22,7 @@ var (
 // TestMain 让整个包的测试共用连接池，并在结束时收摊。
 // 连不上库时把错误交给各个用例，由它们 skip。
 func TestMain(m *testing.M) {
-	testSchema, testInitErr = readxml.LoadSchema("../pdb.xml")
+	testSchema, testInitErr = readxml.LoadSchema("../internal/example/pdb.xml")
 	if testInitErr == nil {
 		testInitErr = Init(context.Background(), testSchema)
 	}

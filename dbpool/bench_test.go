@@ -16,7 +16,7 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 
 	"pdbgen/dbctx"
-	"pdbgen/ptable"
+	"pdbgen/internal/example/ptable"
 )
 
 // 基准要连 pdb.xml 里的库，结果主要是往返时间；分配数（allocs/op）和库无关，是客户端的开销。

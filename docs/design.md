@@ -36,7 +36,7 @@ pdbgen 是面向游戏服务端的 PostgreSQL 数据访问框架：`pdb.xml` 定
 
 ### 1.2 开销
 
-`go test ./dbpool ./ptable -run '^$' -bench . -benchmem`，测试程序和 PostgreSQL 18.7 在同一台机器的同一个容器里（4 个 CPU，一次往返约 0.2ms）。换一台机器只有相对关系和分配数有参考价值：分配是客户端的开销，和库无关；线上的耗时主要由往返次数乘以网络延迟决定。
+`go test ./dbpool ./internal/example/ptable -run '^$' -bench . -benchmem`，测试程序和 PostgreSQL 18.7 在同一台机器的同一个容器里（4 个 CPU，一次往返约 0.2ms）。换一台机器只有相对关系和分配数有参考价值：分配是客户端的开销，和库无关；线上的耗时主要由往返次数乘以网络延迟决定。
 
 | 场景 | 往返 | 耗时 | 分配 |
 |---|---|---|---|
@@ -376,7 +376,7 @@ ptable.UserTable.Select(ctx).WhereId(">", lastID).OrderById().Limit(1000).List()
 
 - pdb.xml 不用写任何东西：pdb.xml 只描述表，查询的条件在调用处给。更复杂的查询照旧手写 SQL（`ext_*.go`）。
 - 入口：主键 (id) 和每个普通索引 (c0, …, cn-1) 的每个前缀 c0…ck-1（k < n）一个入口，`k = 0` 是 `Select(ctx)`，否则 `SelectBy<c0…ck-1>(ctx, …)`，参数是这几列的等值；入口的下一列是 ck，几个索引前缀相同时一个入口有几个下一列。整个索引都等值的不生成（唯一索引用 `GetByXxx`，非唯一用 `ListByXxx`）；部分索引不生成。列的类型不限。
-- 每一步是生成的一个类型，只带合法的下一步：入口上是下一列的 `Where<列>(op, v)` 和 `OrderBy<列>()`；`Where<列>` 之后只有同一列的 `And<列>(op, v)` 和 `OrderBy<列>()`；`And<列>` 之后只有 `OrderBy<列>()`。`OrderBy<列>` 返回 `dbctx.Ordered[*Xxx]`：`Desc()`、`Limit(n)`、`List()`、`First()`；`Limit` 之后只有 `List`（`First` 自己就是 `LIMIT 1`）。`v` 的类型是列的类型，字面量直接写。所以列不在索引里、范围加在等值列上、按别的列排、少了 `OrderBy`、`Limit` 后接 `First` 这些都编译不过（`ptable/select_misuse_test.go` 守着）。中间类型导出（`MailSelectByUid` 这样），调用方能写返回半条链的函数。
+- 每一步是生成的一个类型，只带合法的下一步：入口上是下一列的 `Where<列>(op, v)` 和 `OrderBy<列>()`；`Where<列>` 之后只有同一列的 `And<列>(op, v)` 和 `OrderBy<列>()`；`And<列>` 之后只有 `OrderBy<列>()`。`OrderBy<列>` 返回 `dbctx.Ordered[*Xxx]`：`Desc()`、`Limit(n)`、`List()`、`First()`；`Limit` 之后只有 `List`（`First` 自己就是 `LIMIT 1`）。`v` 的类型是列的类型，字面量直接写。所以列不在索引里、范围加在等值列上、按别的列排、少了 `OrderBy`、`Limit` 后接 `First` 这些都编译不过（`internal/example/ptable/select_misuse_test.go` 守着）。中间类型导出（`MailSelectByUid` 这样），调用方能写返回半条链的函数。
 - 编译期查不出来、运行时 panic 的只有：运算符不是 `>`、`>=`、`<`、`<=`（等值写在 `SelectBy…` 的参数里），`Where` 和 `And` 在同一边，`Limit(n ≤ 0)`。SQL 的等值部分是生成的常量，范围、`DESC`、`LIMIT` 由 `dbctx.Select` 拼，列名都来自生成器，运算符只有这四个，没有调用方传进来的文字。
 - 补主键当第二排序列，排序列有相同值时顺序也确定；`Desc` 两列一起倒序。排序列就是主键时只排一列。PostgreSQL 在 (uid, col) 索引上走 Index Scan 加 Incremental Sort（只在相同值之间排），带 LIMIT 时读的行数和 LIMIT 相当；行数少、没有 LIMIT 时规划器也可能选 Bitmap Scan 再排序，排的只是查出来的这些行。
 - 等值列和排序列（不含主键）进 `CheckPredicate`；带 `Limit` / `First` 时还要过 `CheckNoPendingDelete`（2.3）。
@@ -486,6 +486,10 @@ ptable.ChatMessageTable.SelectByUidNpcId(ctx, uid, npcId).CreatedAtBetween(from,
 - **Procedure 与 Transaction 的职责划分与命名**：[design-procedure-transaction.md](design-procedure-transaction.md)（提案，Phase 1-5 已实施）。实施时并入本文正文，并在变更记录里留痕。
 
 ## 7. 变更记录
+
+### 2026-12-23 示例挪进 internal/example
+
+- 根目录的 `pdb.xml`、`ptable/`、`example/` 挪进 `internal/example/`：别的项目导入会编译不过，不会把自己的 `ptable` 错导成 pdbgen 的。框架的接口不变。
 
 ### 2026-12-23 事务边界、身份表、生成器校验、日志的正确性改造
 

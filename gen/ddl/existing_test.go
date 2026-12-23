@@ -16,7 +16,7 @@ import (
 // tempSchema 连上 pdb.xml 里的库，建一个临时 schema，测试结束时删掉。
 func tempSchema(t *testing.T) (*pgx.Conn, string) {
 	t.Helper()
-	base, err := readxml.LoadSchema("../../pdb.xml")
+	base, err := readxml.LoadSchema("../../internal/example/pdb.xml")
 	if err != nil {
 		t.Fatal(err)
 	}

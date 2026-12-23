@@ -7,11 +7,11 @@ import (
 
 // TestLoadSchemaRepoFile 仓库里的 pdb.xml 能读，值和行号都对。
 func TestLoadSchemaRepoFile(t *testing.T) {
-	s, err := LoadSchema("../pdb.xml")
+	s, err := LoadSchema("../internal/example/pdb.xml")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if s.File != "../pdb.xml" || s.Package != "ptable" || s.PoolMaxConns != 100 || s.LockTimeoutMs != 1000 || !s.ShowSQL {
+	if s.File != "../internal/example/pdb.xml" || s.Package != "ptable" || s.PoolMaxConns != 100 || s.LockTimeoutMs != 1000 || !s.ShowSQL {
 		t.Fatalf("根元素的属性没读对: %+v", s)
 	}
 	if len(s.Beans) == 0 || len(s.Tables) == 0 {

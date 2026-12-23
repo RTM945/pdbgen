@@ -9,7 +9,7 @@ import (
 	"time"
 
 	"pdbgen/dbctx"
-	"pdbgen/ptable"
+	"pdbgen/internal/example/ptable"
 )
 
 // 这个文件验证 pdb.xml 的 lock（docs/design.md 2.8）：user_mail 声明了 lock="uid"，

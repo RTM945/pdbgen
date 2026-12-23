@@ -38,7 +38,7 @@ const byCreatedAt = `<partition variable="createdAt" days="30"/>`
 // TestGeneratePartitionedAgainstDatabase 分区表在真实 PG 上：建父表、挂上分区后再跑都无事可做（分区不当成表，
 // 父表的索引读得到）、加列传到分区、分区方式对不上报错。
 func TestGeneratePartitionedAgainstDatabase(t *testing.T) {
-	base, err := readxml.LoadSchema("../../pdb.xml")
+	base, err := readxml.LoadSchema("../../internal/example/pdb.xml")
 	if err != nil {
 		t.Fatal(err)
 	}

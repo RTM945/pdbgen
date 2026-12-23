@@ -10,7 +10,7 @@ import (
 	"time"
 
 	"pdbgen/dbctx"
-	"pdbgen/ptable"
+	"pdbgen/internal/example/ptable"
 )
 
 // TestRunHooksInOrder 钩子按注册顺序执行。

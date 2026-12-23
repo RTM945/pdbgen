@@ -17,10 +17,10 @@ go vet ./...
 
 # 生成 Go 数据表代码：写入 genOutput 目录（相对 pdb.xml 所在的目录，默认 ./ptable）。
 # 改了 pdb.xml、模板或者生成器都要重新生成（TestPtableIsUpToDate 会检查）
-go run ./gen/bean -schema ./pdb.xml
+go run ./gen/bean -schema ./internal/example/pdb.xml
 
 # 生成 DDL：连接 pdb.xml 里的 url 读库里的真实结构，把 SQL 打到 stdout（不写文件、不执行）
-go run ./gen/ddl -schema ./pdb.xml > ddl.sql
+go run ./gen/ddl -schema ./internal/example/pdb.xml > ddl.sql
 # 不连库：-base 另一份 pdb.xml（当库里是它建出来的样子，打两个版本之间的增量），-base empty（完整建表语句）
 go run ./gen/ddl -schema new/pdb.xml -base old/pdb.xml > ddl.sql
 
@@ -33,7 +33,7 @@ PDBGEN_REQUIRE_DB=1 go test ./...
 CGO_ENABLED=1 PDBGEN_REQUIRE_DB=1 go test -race ./...
 
 # 基准（连库）：数字记在 design.md 1.2，改了 Procedure / flush / 日志的路径要重跑并更新
-go test ./dbpool ./ptable -run '^$' -bench . -benchmem
+go test ./dbpool ./internal/example/ptable -run '^$' -bench . -benchmem
 ```
 
 两个生成器的 `-schema` 默认值是 `./pdb.xml`。`genOutput` 相对 pdb.xml 所在的目录，在哪个目录下运行都一样。不提交编出来的生成器（`.gitignore` 忽略 `*.exe`）：用 pdbgen 的项目在自己的 go.mod 里登记成工具，版本跟着 go.mod 走——`go get -tool pdbgen/gen/bean pdbgen/gen/ddl`，之后 `go tool bean -schema app/pdb.xml`、`go tool ddl -schema app/pdb.xml`。改了模板或运行时接口（`dbctx.Flusher` 等）要重新生成用到 pdbgen 的项目的 `ptable`，否则旧的生成代码编不过（go_pg_test 还在用它 `bin/` 下拷贝的旧 exe）。
@@ -47,7 +47,7 @@ pdb.xml ──readxml──┬─> gen/ddl  连库内省 → CREATE/ALTER DDL（
                    └─> gen/bean 模板渲染 → ptable/<表名>.pdb.go（每个 table 一个文件）
 ```
 
-- [pdb.xml](pdb.xml) 同时是生成配置和表结构定义：`bean` 声明字段（Go 类型），`table` 把 bean 映射到表名、主键、索引。运行时参数（连接池、各类超时、`showSQL`、`appName`）也在这里。
+- [internal/example/pdb.xml](internal/example/pdb.xml) 同时是生成配置和表结构定义：`bean` 声明字段（Go 类型），`table` 把 bean 映射到表名、主键、索引。运行时参数（连接池、各类超时、`showSQL`、`appName`）也在这里。
 - [readxml/](readxml/) 只负责读 `pdb.xml` 和命名转换；生成器的中间模型（`field` / `tableGen` / `queryMethod`）在 `gen/bean` 里。[readxml/parse.go](readxml/parse.go) 自己解析 XML（不用 `encoding/xml` 的 Unmarshal），每个元素的属性表就是允许的全部属性：不认识的元素和属性、写不对的值都报错，带 `文件:行号`，一次报全（design.md 第 4 节）。加属性就是在对应元素的属性表里加一项，结构体（[readxml/xml.go](readxml/xml.go)）同步加字段。
 - [gen/ddl/main.go](gen/ddl/main.go) 只做增量：缺的表/列/索引才生成 DDL；已存在的列只做校验（类型不符、XML 要求 NOT NULL 但库里可空 → 直接报错），**不存在任何修改列类型或 DROP 的逻辑**，主键/索引定义对不上也是报错而不是重建。输出包在 `BEGIN; ... COMMIT;` 里。先过 `readxml.Check`（[readxml/check.go](readxml/check.go)，和 genbean 共用的校验：名字、类型、主键、索引、分区、63 字节、重名；只和 Go 代码有关的留在 genbean）。索引拿 `pg_get_indexdef` 整个比，不只比列；不能自动确定怎么改的一律报错。连库用 `QueryExecModeExec`，经过 pgBouncer 也能用。`TestGenerateAgainstDatabase` 在真实 PG 的临时 schema 里跑完整流程（建表、再跑无事可做、加列加索引、定义不符报错），测完删掉 schema；每次建完还核对 `tablesFromSchema`（`-base` 用的、从 pdb.xml 推出来的表结构）和库里读出来的一样（主键自带的唯一索引也算一个索引）。`-base` 不连库：`generate` 是"读库 + `generateFrom`"，`-base` 换成"`tablesFromSchema(旧 xml)` + `generateFrom`"，生成逻辑同一份；`TestGenerateFromBase` 不要库。Go 类型映射：`int64→BIGINT`、`int32→INTEGER`、`int16/int8→SMALLINT`、`string→TEXT`、`bool→BOOLEAN`、`float32→REAL`、`float64→DOUBLE PRECISION`、`vector(N)→vector(N)`（pgvector，没有默认值，只能随建表一起建），非空列生成 `NOT NULL DEFAULT` 默认值（bool 默认 `false`，数值默认 `0`，文本默认 `''`）。
 - [gen/bean/main.go](gen/bean/main.go) + [gen/bean/template.go](gen/bean/template.go) 生成 `ptable/<表名>.pdb.go`。模板是 Go 源码里的一个字符串常量，生成后经 `gofmt` 格式化。框架不支持的 schema 在这里直接报错（规则见 [docs/design.md](docs/design.md) 第 4 节），不要为了兼容某种 schema 去放宽它；所有表的错误一次报出来，带 `pdb.xml:行号`。[gen/bean/output.go](gen/bean/output.go) 负责写文件：内容没变不写；删除输出目录里不再需要的生成文件（第一行是 `header` 的 `.go` 文件，包括以前的 `<表名>.go`），不碰手写文件；要写的文件名被手写文件占着就报错，一个都不写。生成代码导入的 dbctx 路径从 readxml 的导入路径推出来（`dbctxImport`），模块改名不用改模板。
@@ -55,14 +55,14 @@ pdb.xml ──readxml──┬─> gen/ddl  连库内省 → CREATE/ALTER DDL（
 生成代码对表结构的约定：
 
 - 复合索引用逗号分隔写在 `index` 的 `variable` 上（`uid,actId`）。**unique 索引生成单行查询 `GetByXxx`，非 unique 索引生成列表查询 `ListByXxx`**，主键固定是 `GetById`。改 `unique` 会改变生成的 API 形态。
-- 范围、排序、LIMIT 查询用 Select 链：`XxxTable.SelectByUid(ctx, uid).WhereSeq(">", since).OrderBySeq().Desc().Limit(n).List()`（`First()` 取一行），入口和每一步的类型按主键和普通索引的前缀生成，只带合法的下一步，写错的链编不过（`ptable/select_misuse_test.go`）；运算符写错、`Where` 和 `And` 同一边才在运行时 panic。实现在 `dbctx/select.go`，生成器里是 `selectEntry`。pdb.xml 不写查询，更复杂的照旧手写进 `ext_*.go`。带 LIMIT 时本事务有这张表还没落库的删除会 panic（`dbctx.CheckNoPendingDelete`）。规则见 [docs/design.md](docs/design.md) 第 4 节。
+- 范围、排序、LIMIT 查询用 Select 链：`XxxTable.SelectByUid(ctx, uid).WhereSeq(">", since).OrderBySeq().Desc().Limit(n).List()`（`First()` 取一行），入口和每一步的类型按主键和普通索引的前缀生成，只带合法的下一步，写错的链编不过（`internal/example/ptable/select_misuse_test.go`）；运算符写错、`Where` 和 `And` 同一边才在运行时 panic。实现在 `dbctx/select.go`，生成器里是 `selectEntry`。pdb.xml 不写查询，更复杂的照旧手写进 `ext_*.go`。带 LIMIT 时本事务有这张表还没落库的删除会 panic（`dbctx.CheckNoPendingDelete`）。规则见 [docs/design.md](docs/design.md) 第 4 节。
 - 部分索引：`<index variable="uid" where="state=0, flag=true" method="PendingByUid"/>` 生成 `ListPendingByUid`（unique 时 `Get` 前缀），`variable` 可省（索引建在主键上，查询无参数）。`where` 只支持 bool 和整数列，常量写进 SQL 而不是 `$n` 参数（否则规划器用不上部分索引）。规则见 [docs/design.md](docs/design.md) 第 4 节。
 - `<table lock="uid">`：每一行由 key 等于这一列的值的 bigint 咨询锁保护，生成的实体实现 `dbctx.Owned`，事务没持有这把锁时查出来的行只读（`SetXxx` / `Delete` panic）。普通表必须写明：归某个玩家的写锁的列，不归哪把锁管的写 `lock="none"`，都不写时 genbean 报错；分区表不写。规则见 design.md 2.8。
 - 分区的只追加表：`<partition variable="createdAt" days="30"/>`（可选 `start`），分区列是 int64、约定存 **unix 秒**，`days` 天一个分区，接着库里已有的分区往后切。主键可以写几列、必须含分区列、不能自增；插入后不能改、不能删；没给分区列等值的查询必须给范围（Select 链的 `CreatedAtBetween(from, to)`、`ListByXxx` 末尾的两个参数），漏写编不过，写反或者不是 unix 秒时 panic（`dbctx.CheckPartitionRange`）。一次插几行用 `InsertAll`（一次往返）。genddl 只建父表，分区由服务调 `XxxTable.CreatePartitions(ctx, from, to)` 建（`dbctx/partition.go`）。模板是 `appendTemplate`，查询和 Select 链两段（`queriesTemplate` / `selectsTemplate`）和普通表共用。规则见 [docs/design.md](docs/design.md) 4.1。
 - 其他表的主键必须是 `int64` 且 `autoIncrement="true"`：不出现在 INSERT 的字段列表里，靠 `RETURNING id` 回填，也不参与 UPDATE。`primaryKey` 的 `start` / `step` 生成 `START WITH` / `INCREMENT BY`；只影响 identity 首次创建，已存在的 identity 不会被自动修改。
 - SQL 里的表名带 schema（`"public"."user_mail"`，`schema` 属性默认 `public`），和 DDL 建表的位置一致，不依赖连接的 search_path。`TableName()` 仍然是不带 schema 的表名（身份表的 key、日志和错误信息）。
 - 表名只能是小写字母开头的 snake_case：它同时是 SQL 表名、文件名和 Go 名字的一部分。
-- `ptable/` 下的 `<表名>.pdb.go` 全部是生成产物，不要手改；改结构要改 `pdb.xml`、必要时改模板，然后重新生成并提交。`ptable/delete_test.go`、`ptable/select_misuse_test.go` 是手写测试，`ptable/testdata/selectmisuse/` 是后者编译的故意写错的包（在 testdata 里，`./...` 不碰）。
+- `internal/example/ptable/` 下的 `<表名>.pdb.go` 全部是生成产物，不要手改；改结构要改 `pdb.xml`、必要时改模板，然后重新生成并提交。`internal/example/ptable/delete_test.go`、`internal/example/ptable/select_misuse_test.go` 是手写测试，`internal/example/ptable/testdata/selectmisuse/` 是后者编译的故意写错的包（在 testdata 里，`./...` 不碰）。
 - 向量列：`type="vector(1024)"`，只写不读（只有 `SetXxx([]float32)`，查询不带它），最近邻查询手写、参数用 `dbctx.NewVector`（例子 `dbpool/testdata/vector/ptable/ext_user_memory.go`）。规则见 [docs/design.md](docs/design.md) 4.2。它的连库测试（`TestVectorColumn`、`TestVectorAgainstDatabase`）要库里装了 pgvector，没装就跳过，`PDBGEN_REQUIRE_DB=1` 也不会失败；改了向量相关的代码要在装了的库上跑。`dbpool/testdata/vector/` 改了模板也要重新生成。
 - `dbpool/testdata/partition/` 是分区表集成测试（`dbpool/partition_test.go`）用的 pdb.xml 和生成代码，schema 是测试自己建、自己删的 `pdbgen_partition_test`。改了模板也要重新生成它（`TestPtableIsUpToDate` 一起检查）：`go run ./gen/bean -schema ./dbpool/testdata/partition/pdb.xml`。
 
@@ -70,7 +70,7 @@ pdb.xml ──readxml──┬─> gen/ddl  连库内省 → CREATE/ALTER DDL（
 
 ### 脏标记 + 事务工作集（[dbctx/](dbctx/)、[dbpool/transaction.go](dbpool/transaction.go)）
 
-生成的结构体是"当前值 + dirty 位掩码 + 三个状态位（loaded / deleted / detached）"（见 [ptable/user_red_envelope.go](ptable/user_red_envelope.go)）：
+生成的结构体是"当前值 + dirty 位掩码 + 三个状态位（loaded / deleted / detached）"（见 [user_red_envelope.pdb.go](internal/example/ptable/user_red_envelope.pdb.go)）：
 
 - `SetXxx` 值没变就不置脏位，变了就 `dirty |= 1<<n`；实体脱离事务时 panic，写了 `lock` 的表在本事务没持有这一行的锁（`foreign`）时也 panic。getter 只读当前值。生成器按 bean 字段顺序给除主键外的列分配位。
 - `dbctx.Flusher` 是运行时看到的实体：`TableName()` / `Identity()` 给出行的身份（`Identity` 为 0 表示主键未回填）；`FlushStmt()` 在未 `loaded` 时返回空，`deleted` 时返回 `DELETE`，否则用 `dbctx.UpdateStmt` 拼**只含脏列的 UPDATE**；`FlushDone()` 只清脏位（不清 `loaded` / `deleted`：删掉的对象不能再用）；`SnapshotState()` / `RestoreState()` 就是整条结构体拷贝；`DirtyColumns()` 给 `CheckPredicate` 用；`Detach()` 让实体脱离事务。
@@ -119,4 +119,4 @@ pdb.xml ──readxml──┬─> gen/ddl  连库内省 → CREATE/ALTER DDL（
 
 ## 参考实现
 
-[example/logic/redenvelope/red_envelope.go](example/logic/redenvelope/red_envelope.go) 展示了推荐的业务写法：业务结构体内嵌 `*ptable.Xxx` 加一个 `readonly` 标志，`Get` 调 `GetByXxx`（事务里、Query 里都行），查不到时构造新实体并 `Insert`，之后所有修改只调 `SetXxx`；校验放在最前面，失败就返回错误让整个 Procedure 回滚。它有不连库的单元测试（跨天刷新、次数上限），业务逻辑可以照这个样子用 `NewXxx()` 建的对象测。
+[internal/example/logic/redenvelope/red_envelope.go](internal/example/logic/redenvelope/red_envelope.go) 展示了推荐的业务写法：业务结构体内嵌 `*ptable.Xxx` 加一个 `readonly` 标志，`Get` 调 `GetByXxx`（事务里、Query 里都行），查不到时构造新实体并 `Insert`，之后所有修改只调 `SetXxx`；校验放在最前面，失败就返回错误让整个 Procedure 回滚。它有不连库的单元测试（跨天刷新、次数上限），业务逻辑可以照这个样子用 `NewXxx()` 建的对象测。

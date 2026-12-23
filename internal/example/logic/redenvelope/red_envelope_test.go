@@ -5,7 +5,7 @@ import (
 	"testing"
 	"time"
 
-	"pdbgen/ptable"
+	"pdbgen/internal/example/ptable"
 )
 
 func TestSameDay(t *testing.T) {

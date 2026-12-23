@@ -55,7 +55,7 @@ err = logDB.WithTx(ctx, func(ctx context.Context) error {
 })
 ```
 
-更完整的业务写法见 [example/logic/redenvelope](example/logic/redenvelope/red_envelope.go)。
+更完整的业务写法见 [internal/example/logic/redenvelope](internal/example/logic/redenvelope/red_envelope.go)。
 
 ## pdb.xml
 
@@ -115,10 +115,10 @@ return dbctx.QueryList(ctx, dbctx.ReaderFromCtx(ctx, DBName), query, scanUserMem
 ## 生成
 
 ```bash
-go run ./gen/bean -schema ./pdb.xml           # 生成 ptable/<表名>.pdb.go，删掉不再需要的生成文件
-go run ./gen/ddl -schema ./pdb.xml > ddl.sql  # 对照库里的结构生成增量 DDL（包在一个事务里），检查后手工执行
+go run ./gen/bean -schema ./internal/example/pdb.xml           # 生成 ptable/<表名>.pdb.go，删掉不再需要的生成文件
+go run ./gen/ddl -schema ./internal/example/pdb.xml > ddl.sql  # 对照库里的结构生成增量 DDL（包在一个事务里），检查后手工执行
 go run ./gen/ddl -schema new.xml -base old.xml > ddl.sql   # 不连库：old.xml 建出来的库升到 new.xml 的增量
-go run ./gen/ddl -schema ./pdb.xml -base empty > ddl.sql   # 不连库：完整的建表语句
+go run ./gen/ddl -schema ./internal/example/pdb.xml -base empty > ddl.sql   # 不连库：完整的建表语句
 ```
 
 对线上的库执行前先 `SET lock_timeout = '3s';`，大表的索引改成 `CREATE INDEX CONCURRENTLY` 单独建，见 [docs/design.md](docs/design.md) 第 4 节。

@@ -13,7 +13,7 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 
 	"pdbgen/dbctx"
-	"pdbgen/ptable"
+	"pdbgen/internal/example/ptable"
 )
 
 // insertEnvelope 在自己的事务里插入一行 (uid, actId=1)，测试结束时删掉这个 uid 的所有行。

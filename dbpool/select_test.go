@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"pdbgen/ptable"
+	"pdbgen/internal/example/ptable"
 )
 
 // seedMailsWithConfId 给 uid 插入几封邮件，conf_id 依次是 confIds，返回各自的 id（插入顺序，id 递增）。

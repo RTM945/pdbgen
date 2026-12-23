@@ -7,7 +7,7 @@ import (
 	"time"
 
 	"pdbgen/dbctx"
-	"pdbgen/ptable"
+	"pdbgen/internal/example/ptable"
 )
 
 // TestRollbackRestoresLoadedRecord 业务返回错误后，事务里的对象必须回到加载时的状态，
