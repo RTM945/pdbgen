@@ -33,8 +33,7 @@ func TestRoundTrips(t *testing.T) {
 		if got := ReadStats().DBCalls - calls; got != uint64(s.calls) {
 			t.Errorf("%s: 期望 %d 次交互，实际 %d", s.name, s.calls, got)
 		}
-		// 大 Batch 边发边收，网络上会多几次
-		if got := link.turns.Load() - turns; got != int64(s.calls) && !strings.Contains(s.name, "100") {
+		if got := link.turns.Load() - turns; got < int64(s.calls) || got > int64(s.calls) && !s.bigBatch {
 			t.Errorf("%s: 期望 %d 次往返，网络上实际 %d", s.name, s.calls, got)
 		}
 	}
@@ -57,14 +56,6 @@ func waitIdle(t *testing.T) {
 			t.Fatalf("连接没有还回池，占着 %d 条", pool.Stat().AcquiredConns())
 		}
 	}
-}
-
-func backendPID(ctx context.Context, t *testing.T) (pid int32) {
-	t.Helper()
-	if err := dbctx.SQLTxFromCtx(ctx, ptable.DBName).QueryRow(ctx, "SELECT pg_backend_pid()").Scan(&pid); err != nil {
-		t.Error(err)
-	}
-	return pid
 }
 
 // TestLockHeldUntilEnd 四种锁、key 的边界值：进回调时确实持有锁，SET LOCAL 已经生效，事务结束就放开。
@@ -115,11 +106,16 @@ func TestLockHeldUntilEnd(t *testing.T) {
 }
 
 // TestBeginFailures 拿锁那一步的每种失败：回调不执行，错误分类对，连接池只有一条连接也接着能用。
-// keep 是连接应不应该留着（忙是常事，不能每次都丢一条连接）。
+//
+// newConns 是失败 3 次、再成功 1 次，池一共新开了几条连接。数的是池到服务端（或 pgBouncer）的连接，不看 pg_backend_pid：
+// 经过 pgBouncer 时每个事务都可能换一个后端，和池丢没丢连接无关。必须保证的是：忙和服务端超时是常事，不能丢连接（0）；
+// 断了的连接不能再给下一个请求用（3）。客户端取消时也是 3，因为 pgx 5.11 会关掉那条连接，升级 pgx 后不一样了可以改。
 func TestBeginFailures(t *testing.T) {
 	setupTestDB(t)
 	key := time.Now().UnixNano()
-	holder, err := New(t.Context(), SchemaConfig(testSchema))
+	cfg := SchemaConfig(testSchema)
+	cfg.IdleInTransactionSessionTimeout, cfg.TransactionTimeout = 0, 0 // 一直占着锁到测试结束，慢机器上会超过 5 秒
+	holder, err := New(t.Context(), cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -132,7 +128,7 @@ func TestBeginFailures(t *testing.T) {
 			close(ready)
 			<-release
 			return nil
-		}); err != nil && !strings.Contains(err.Error(), "idle-in-transaction") {
+		}); err != nil {
 			t.Error(err)
 		}
 	}()
@@ -153,24 +149,25 @@ func TestBeginFailures(t *testing.T) {
 		conf func(*Config)
 		opts func(context.Context) (context.Context, time.Duration)
 		want func(error) bool
-		keep bool
+
+		newConns int64
 	}{
-		{name: "try 锁忙", lock: TryAdvisoryLock(key), want: is(ErrAdvisoryLockNotAcquired), keep: true},
-		{name: "lock_timeout", lock: AdvisoryLock(key), conf: func(c *Config) { c.LockTimeout = wait }, want: is(ErrAdvisoryLockNotAcquired), keep: true},
-		{name: "statement_timeout", lock: AdvisoryLock(key), conf: func(c *Config) { c.StatementTimeout = wait }, want: pgCode("57014"), keep: true},
-		{name: "预算到期", lock: AdvisoryLock(key), opts: func(ctx context.Context) (context.Context, time.Duration) { return ctx, wait }, want: is(ErrTimeout)},
+		{name: "try 锁忙", lock: TryAdvisoryLock(key), want: is(ErrAdvisoryLockNotAcquired)},
+		{name: "lock_timeout", lock: AdvisoryLock(key), conf: func(c *Config) { c.LockTimeout = wait }, want: is(ErrAdvisoryLockNotAcquired)},
+		{name: "statement_timeout", lock: AdvisoryLock(key), conf: func(c *Config) { c.StatementTimeout = wait }, want: pgCode("57014")},
+		{name: "预算到期", lock: AdvisoryLock(key), opts: func(ctx context.Context) (context.Context, time.Duration) { return ctx, wait }, want: is(ErrTimeout), newConns: 3},
 		{name: "调用方取消", lock: AdvisoryLock(key), opts: func(ctx context.Context) (context.Context, time.Duration) {
 			ctx, cancel := context.WithCancel(ctx)
 			time.AfterFunc(wait, cancel)
 			return ctx, 0
-		}, want: is(context.Canceled)},
+		}, want: is(context.Canceled), newConns: 3},
 		{name: "连接被杀", lock: AdvisoryLock(key), opts: func(ctx context.Context) (context.Context, time.Duration) {
 			time.AfterFunc(wait, func() {
 				_, _ = holder.pool.Exec(context.Background(), `SELECT pg_terminate_backend(pid) FROM pg_locks WHERE locktype = 'advisory' AND NOT granted
 					AND classid::bigint = ($1::bigint >> 32) AND objid::bigint = ($1::bigint & 4294967295)`, key)
 			})
 			return ctx, 0
-		}, want: pgCode("57P01")},
+		}, want: pgCode("57P01"), newConns: 3},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			reopen(t, func(c *Config) {
@@ -179,10 +176,15 @@ func TestBeginFailures(t *testing.T) {
 					tc.conf(c)
 				}
 			})
-			var before, after int32
-			if err := WithTx(t.Context(), func(ctx context.Context) error { before = backendPID(ctx, t); return nil }); err != nil {
+			ok := func(ctx context.Context) error {
+				_, err := dbctx.SQLTxFromCtx(ctx, ptable.DBName).Exec(ctx, "SELECT 1")
+				return err
+			}
+			if err := WithTx(t.Context(), ok); err != nil { // 先开好那条连接
 				t.Fatal(err)
 			}
+			pool := active.Load().pool
+			before := pool.Stat().NewConnsCount()
 			for range 3 {
 				ctx, timeout := t.Context(), time.Duration(0)
 				if tc.opts != nil {
@@ -197,12 +199,13 @@ func TestBeginFailures(t *testing.T) {
 				}
 				waitIdle(t)
 			}
-			if err := WithTx(t.Context(), func(ctx context.Context) error { after = backendPID(ctx, t); return nil }); err != nil {
+			if err := WithTx(t.Context(), ok); err != nil {
 				t.Fatalf("之后连接池应该还能用: %v", err)
 			}
-			if (before == after) != tc.keep {
-				t.Errorf("连接留着没有：期望 %v，实际 %v", tc.keep, before == after)
+			if n := pool.Stat().NewConnsCount() - before; n != tc.newConns {
+				t.Errorf("新开了 %d 条连接，期望 %d", n, tc.newConns)
 			}
+			waitIdle(t)
 		})
 	}
 }

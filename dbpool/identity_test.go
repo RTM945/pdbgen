@@ -24,8 +24,11 @@ func inRolledBackTx(t *testing.T, uid int64, fn func(ctx context.Context, tx dbc
 		fn(ctx, dbctx.SQLTxFromCtx(ctx, ptable.DBName))
 		return errRollback
 	})
-	if errors.Is(err, errRollback) {
+	switch {
+	case errors.Is(err, errRollback):
 		return nil
+	case err == nil:
+		return errors.New("the transaction committed, want a rollback")
 	}
 	return err
 }

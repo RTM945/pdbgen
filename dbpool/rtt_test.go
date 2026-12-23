@@ -125,13 +125,16 @@ func openSlow(tb testing.TB, rtt time.Duration, change func(*Config)) *slowLink 
 
 var errUndo = errors.New("undo") // 场景结束时回滚，不留数据
 
-// rttScene 是一种业务写法，calls 是期望的往返次数，包含 BEGIN 和 COMMIT / ROLLBACK。
+// rttScene 是一种业务写法，calls 是期望的逻辑交互次数（Stats.DBCalls），包含 BEGIN 和 COMMIT / ROLLBACK。
 type rttScene struct {
 	name  string
 	calls int
 	opts  func(uid int64) ProcedureOptions
 	want  error
 	fn    func(ctx context.Context, uid int64, ids []int64)
+
+	// bigBatch：一个 Batch 大到要边发边收，代理数到的收发轮次（slowLink.turns）可能比 calls 多。逻辑次数照样要对。
+	bigBatch bool
 }
 
 func noLock(int64) ProcedureOptions       { return ProcedureOptions{} }
@@ -154,24 +157,24 @@ func rttScenes() []rttScene {
 		m.SetState(m.State() + 1)
 	}
 	scenes := []rttScene{
-		{"空事务", 2, noLock, nil, func(context.Context, int64, []int64) {}},
-		{"持锁空事务", 2, tryLock, nil, func(context.Context, int64, []int64) {}},
-		{"try锁读改写", 4, tryLock, nil, getSet},
-		{"阻塞锁读改写", 4, waitLock, nil, getSet},
-		{"改了再回滚", 3, tryLock, errUndo, getSet},
-		{"同一行读20次", 3, tryLock, nil, func(ctx context.Context, _ int64, ids []int64) {
+		{name: "空事务", calls: 2, opts: noLock, fn: func(context.Context, int64, []int64) {}},
+		{name: "持锁空事务", calls: 2, opts: tryLock, fn: func(context.Context, int64, []int64) {}},
+		{name: "try锁读改写", calls: 4, opts: tryLock, fn: getSet},
+		{name: "阻塞锁读改写", calls: 4, opts: waitLock, fn: getSet},
+		{name: "改了再回滚", calls: 3, opts: tryLock, want: errUndo, fn: getSet},
+		{name: "同一行读20次", calls: 3, opts: tryLock, fn: func(ctx context.Context, _ int64, ids []int64) {
 			for range 20 {
 				ptable.UserMailTable.GetById(ctx, ids[0])
 			}
 		}},
-		{"改50行", 4, tryLock, nil, func(ctx context.Context, uid int64, _ []int64) {
+		{name: "改50行", calls: 4, opts: tryLock, fn: func(ctx context.Context, uid int64, _ []int64) {
 			for _, m := range ptable.UserMailTable.SelectByUid(ctx, uid).OrderByConfId().List() {
 				m.SetState(m.State() + 1)
 			}
 		}},
 	}
 	for _, n := range []int{5, 10, 20, 50} {
-		scenes = append(scenes, rttScene{fmt.Sprintf("逐个读%d行再改", n), 3 + n, tryLock, nil, func(ctx context.Context, _ int64, ids []int64) {
+		scenes = append(scenes, rttScene{name: fmt.Sprintf("逐个读%d行再改", n), calls: 3 + n, opts: tryLock, fn: func(ctx context.Context, _ int64, ids []int64) {
 			for _, id := range ids[:n] {
 				m := ptable.UserMailTable.GetById(ctx, id)
 				m.SetState(m.State() + 1)
@@ -179,25 +182,25 @@ func rttScenes() []rttScene {
 		}})
 	}
 	for _, n := range []int{1, 10, 20, 100} {
-		scenes = append(scenes, rttScene{fmt.Sprintf("逐条插入%d行", n), 2 + n, tryLock, errUndo, func(ctx context.Context, uid int64, _ []int64) {
+		scenes = append(scenes, rttScene{name: fmt.Sprintf("逐条插入%d行", n), calls: 2 + n, opts: tryLock, want: errUndo, fn: func(ctx context.Context, uid int64, _ []int64) {
 			for _, m := range newMails(uid, n) {
 				ptable.UserMailTable.Insert(ctx, m)
 			}
 		}})
 	}
 	for _, n := range []int{5, 10, 20, 50} {
-		scenes = append(scenes, rttScene{fmt.Sprintf("ListByIds读%d行再改", n), 4, tryLock, nil, func(ctx context.Context, _ int64, ids []int64) {
+		scenes = append(scenes, rttScene{name: fmt.Sprintf("ListByIds读%d行再改", n), calls: 4, opts: tryLock, fn: func(ctx context.Context, _ int64, ids []int64) {
 			for _, m := range ptable.UserMailTable.ListByIds(ctx, ids[:n]) {
 				m.SetState(m.State() + 1)
 			}
 		}})
 	}
 	for _, n := range []int{1, 10, 20, 100, 1000} {
-		scenes = append(scenes, rttScene{fmt.Sprintf("InsertAll插入%d行", n), 3, tryLock, errUndo, func(ctx context.Context, uid int64, _ []int64) {
+		scenes = append(scenes, rttScene{name: fmt.Sprintf("InsertAll插入%d行", n), calls: 3, opts: tryLock, want: errUndo, fn: func(ctx context.Context, uid int64, _ []int64) {
 			ptable.UserMailTable.InsertAll(ctx, newMails(uid, n))
-		}})
+		}, bigBatch: n >= 100})
 	}
-	return append(scenes, rttScene{"批量插入后再改", 4, tryLock, nil, func(ctx context.Context, uid int64, _ []int64) {
+	return append(scenes, rttScene{name: "批量插入后再改", calls: 4, opts: tryLock, fn: func(ctx context.Context, uid int64, _ []int64) {
 		mails := newMails(uid, 10)
 		ptable.UserMailTable.InsertAll(ctx, mails)
 		for _, m := range mails {
@@ -229,10 +232,33 @@ func seedMails(tb testing.TB, uid int64) []int64 {
 
 func (s rttScene) run(ctx context.Context, uid int64, ids []int64) error {
 	err := Procedure(ctx, s.opts(uid), func(ctx context.Context) error { s.fn(ctx, uid, ids); return s.want })
-	if errors.Is(err, s.want) {
-		return nil
+	return checkResult(err, s.want)
+}
+
+// checkResult 在事务的结果 err 不是 want 时返回错误；want 是 nil 时必须成功，不是 nil 时必须失败。
+func checkResult(err, want error) error {
+	if !errors.Is(err, want) {
+		return fmt.Errorf("transaction result is %v, want %v", err, want)
 	}
-	return err
+	return nil
+}
+
+func TestCheckResult(t *testing.T) {
+	for _, tc := range []struct {
+		err, want error
+		ok        bool
+	}{
+		{nil, nil, true},
+		{errors.New("other"), nil, false},
+		{errUndo, errUndo, true},
+		{fmt.Errorf("wrapped: %w", errUndo), errUndo, true},
+		{nil, errUndo, false},
+		{errors.New("other"), errUndo, false},
+	} {
+		if err := checkResult(tc.err, tc.want); (err == nil) != tc.ok {
+			t.Errorf("结果 %v，期望 %v：checkResult 返回 %v", tc.err, tc.want, err)
+		}
+	}
 }
 
 // BenchmarkRTT 各种写法在不同网络延迟下的耗时，rt/op 是代理数到的真实往返次数。
