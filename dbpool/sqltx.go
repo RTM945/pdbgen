@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync/atomic"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -126,4 +127,22 @@ func (t *sqlTx) release() {
 	}
 	t.conn.Release()
 	t.conn = nil
+}
+
+// countedPool 是 dbpool.Query 回调用的连接池，数它查了几次。
+type countedPool struct {
+	pool  *pgxpool.Pool
+	calls atomic.Int64 // 回调可以开几个 goroutine 同时查，所以是 atomic
+}
+
+var _ dbctx.Querier = (*countedPool)(nil)
+
+func (p *countedPool) Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error) {
+	p.calls.Add(1)
+	return p.pool.Query(ctx, sql, args...)
+}
+
+func (p *countedPool) QueryRow(ctx context.Context, sql string, args ...any) pgx.Row {
+	p.calls.Add(1)
+	return p.pool.QueryRow(ctx, sql, args...)
 }

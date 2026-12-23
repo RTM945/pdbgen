@@ -1,9 +1,11 @@
 package dbpool
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"math"
 	"strings"
 	"sync"
@@ -282,4 +284,35 @@ func TestEndedTxPanics(t *testing.T) {
 		t.Fatal(err)
 	}
 	mustPanic(t, "the transaction has ended", func() { _, _ = tx.Exec(t.Context(), "SELECT 1") })
+}
+
+// TestSlowProcedureLog 每条语句都不慢、次数太多的 Procedure 和 Query 各记一条，带交互次数，不带参数。
+func TestSlowProcedureLog(t *testing.T) {
+	setupTestDB(t)
+	uid := time.Now().UnixNano()
+	ids := seedMails(t, uid)
+	reopen(t, func(c *Config) { c.ShowSQL, c.SlowSQL = false, 50*time.Millisecond })
+	var buf bytes.Buffer
+	SetLogger(slog.New(slog.NewTextHandler(&buf, nil)))
+	defer SetLogger(nil)
+
+	loop := func(ctx context.Context) error {
+		for _, id := range ids[:30] {
+			ptable.UserMailTable.GetById(ctx, id)
+			time.Sleep(2 * time.Millisecond)
+		}
+		return nil
+	}
+	if err := errors.Join(withUID(t.Context(), uid, loop), Query(t.Context(), loop), withUID(t.Context(), uid, func(context.Context) error { return nil })); err != nil {
+		t.Fatal(err)
+	}
+	log := buf.String()
+	for _, want := range []string{`msg="slow procedure"`, "calls=32 statements=30", `msg="slow query callback"`, "calls=30 statements=30"} {
+		if strings.Count(log, want) != 1 {
+			t.Errorf("日志里应该有一条 %s:\n%s", want, log)
+		}
+	}
+	if strings.Contains(log, fmt.Sprint(uid)) {
+		t.Errorf("日志里不能有参数:\n%s", log)
+	}
 }

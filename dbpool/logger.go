@@ -147,6 +147,15 @@ func (t sqlTracer) logBatch(ctx context.Context, cost time.Duration, batch *pgx.
 	l.LogAttrs(ctx, level, "sql batch", attrs...)
 }
 
+// logSlow 记一次耗时达到 SlowSQL 的 Procedure / Query 和它与数据库交互的次数。每条语句都不慢、
+// 只是次数太多（循环里逐条查）的，看语句日志发现不了，要靠它。ctx 带着调用方的值，日志 handler 能取出是哪个请求。
+func (d *DB) logSlow(ctx context.Context, msg string, cost time.Duration, calls, statements int) {
+	if d.slow > 0 && cost >= d.slow {
+		log().LogAttrs(ctx, slog.LevelWarn, msg,
+			slog.Duration("cost", cost), slog.Int("calls", calls), slog.Int("statements", statements))
+	}
+}
+
 // 一条日志的上限：一条语句的字节数，一个 Batch 的语句数。
 const (
 	maxLogSQL        = 8 << 10

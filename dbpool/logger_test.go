@@ -168,7 +168,12 @@ func TestSlowSQL(t *testing.T) {
 				_, err := tx.Exec(ctx, tc.sql)
 				return err
 			})
-			log := buf.String()
+			var log string
+			for line := range strings.Lines(buf.String()) { // 事务本身也慢，另有一条（TestSlowProcedureLog）
+				if !strings.Contains(line, `msg="slow procedure"`) {
+					log += line
+				}
+			}
 			if tc.want == "" {
 				if log != "" {
 					t.Errorf("不应该有日志，实际:\n%s", log)

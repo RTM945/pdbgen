@@ -87,7 +87,8 @@ type Config struct {
 	ShowSQL bool
 
 	// SlowSQL 大于 0 时，执行时间达到它的语句记一条 Warn，失败的语句记一条 Error，不需要打开 ShowSQL。
-	// 没打开 ShowSQL 时只记 SQL 模板（$1），不带参数。
+	// 没打开 ShowSQL 时只记 SQL 模板（$1），不带参数。耗时达到它的 Procedure / Query 也各记一条 Warn，
+	// 带上和数据库交互的次数：每条都不慢、只是次数太多的，要看这一条。
 	SlowSQL time.Duration
 }
 
@@ -162,6 +163,7 @@ type DB struct {
 	beginSQL      string        // BEGIN 加上 SET LOCAL，见 buildBeginSQL
 	budget        time.Duration // Config.TransactionTimeout
 	commitTimeout time.Duration
+	slow          time.Duration // Config.SlowSQL
 	stats         procedureCounters
 }
 
@@ -180,6 +182,7 @@ func New(ctx context.Context, cfg Config) (*DB, error) {
 		beginSQL:      buildBeginSQL(cfg.StatementTimeout, cfg.IdleInTransactionSessionTimeout, cfg.LockTimeout, cfg.ServerTransactionTimeout),
 		budget:        cfg.TransactionTimeout,
 		commitTimeout: cfg.CommitTimeout,
+		slow:          cfg.SlowSQL,
 	}
 	if d.commitTimeout <= 0 {
 		d.commitTimeout = defaultCommitTimeout
@@ -275,7 +278,10 @@ func (d *DB) Query(ctx context.Context, fn func(context.Context) error) (err err
 		ctx, cancel = context.WithTimeoutCause(ctx, d.budget, ErrTimeout)
 		defer cancel()
 	}
+	start, pool := time.Now(), &countedPool{pool: d.pool}
 	defer func() {
+		calls := int(pool.calls.Load())
+		d.logSlow(ctx, "slow query callback", time.Since(start), calls, calls)
 		if r := recover(); r != nil {
 			aerr := dbctx.AbortError(r)
 			if aerr == nil {
@@ -289,7 +295,7 @@ func (d *DB) Query(ctx context.Context, fn func(context.Context) error) (err err
 			err = fmt.Errorf("%w: %w", ErrTimeout, err)
 		}
 	}()
-	return fn(dbctx.WithQuerier(ctx, d.name, d.pool))
+	return fn(dbctx.WithQuerier(ctx, d.name, pool))
 }
 
 // overBudget 报告 err 是不是这次 Procedure / Query 自己的预算到期造成的，

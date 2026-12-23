@@ -108,7 +108,7 @@ func (d *DB) procedure(ctx context.Context, opts ProcedureOptions, fn func(conte
 	// 加锁在 fn 之前，单独一条语句：READ COMMITTED 下 fn 里每条查询各拿新的快照，等锁期间别人提交的都看得到
 	tx, err := d.begin(ctx, opts.Lock)
 	if err != nil {
-		d.finished(tx)
+		d.finished(hookCtx, tx)
 		return d.failed(ctx, err)
 	}
 	txn := newTransaction(tx)
@@ -158,7 +158,7 @@ func (d *DB) procedure(ctx context.Context, opts ProcedureOptions, fn func(conte
 	ended = true
 	rolledBack := notCommitted(err)
 	if !rolledBack { // 那种情况由下面的 rollback 记
-		d.finished(tx)
+		d.finished(hookCtx, tx)
 	}
 	switch {
 	case err == nil:
@@ -203,7 +203,7 @@ func notCommitted(err error) bool {
 func (d *DB) rollback(hookCtx context.Context, tx *sqlTx, txn *transaction) {
 	txn.rollback()
 	d.rollbackSQL(hookCtx, tx)
-	d.finished(tx)
+	d.finished(hookCtx, tx)
 	d.runHooks(hookCtx, "after-rollback", txn.afterRollback)
 }
 
@@ -214,11 +214,13 @@ func (d *DB) rollbackSQL(ctx context.Context, tx *sqlTx) {
 	tx.Rollback(ctx)
 }
 
-// finished 在 SQL 事务结束、钩子执行之前记下耗时和交互次数。
-func (d *DB) finished(tx *sqlTx) {
-	d.stats.procedureTime.observe(time.Since(tx.start))
+// finished 在 SQL 事务结束、钩子执行之前记下耗时和交互次数；慢的记一条日志。
+func (d *DB) finished(ctx context.Context, tx *sqlTx) {
+	cost := time.Since(tx.start)
+	d.stats.procedureTime.observe(cost)
 	d.stats.dbCalls.Add(uint64(tx.calls))
 	d.stats.statements.Add(uint64(tx.statements))
+	d.logSlow(ctx, "slow procedure", cost, tx.calls, tx.statements)
 }
 
 // runHooks 执行钩子，记下耗时和 panic 的个数。
