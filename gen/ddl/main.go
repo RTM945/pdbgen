@@ -10,6 +10,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"flag"
@@ -30,6 +31,7 @@ type DBTable struct {
 	Columns    map[string]DBColumn
 	Indexes    map[string]DBIndex
 	PrimaryKey *DBPrimaryKey
+	Partition  string // 分区表的分区键（pg_get_partkeydef）：RANGE (created_at)；普通表为空
 }
 
 type DBColumn struct {
@@ -52,10 +54,10 @@ type DBIndex struct {
 }
 
 func main() {
-	schemaFile := flag.String("schema", "./pdb.xml", "pdb.xml 的路径")
-	url := flag.String("url", "", "连这个库，代替 pdb.xml 里的 url（带密码的 url 不写进 pdb.xml 时用）；空 = 用 pdb.xml 的")
-	base := flag.String("base", "", "不连库，当库里是另一份 pdb.xml 用 genddl 建出来的样子（打两个版本之间的增量）；"+
-		"empty = 空库（打完整的建表语句）；空 = 连库")
+	schemaFile := flag.String("schema", "./pdb.xml", "path of pdb.xml")
+	url := flag.String("url", "", "database to connect to, instead of the url in pdb.xml (use it to keep a password out of pdb.xml); empty = the url in pdb.xml")
+	base := flag.String("base", "", "do not connect; compare with the tables of another pdb.xml and print the changes between the two versions; "+
+		"the word empty = an empty database (print the full DDL); not set = connect to the database")
 	flag.Parse()
 
 	if err := run(*schemaFile, *url, *base, os.Stdout); err != nil {
@@ -139,7 +141,7 @@ func checkNames(schema *readxml.Schema) error {
 	var errs []string
 	tooLong := func(line int, what, name, hint string) {
 		if len(name) > maxIdentifier {
-			errs = append(errs, at(schema, line)+fmt.Sprintf("%s %q 有 %d 字节，超过了 PostgreSQL 的 %d 字节%s", what, name, len(name), maxIdentifier, hint))
+			errs = append(errs, at(schema, line)+fmt.Sprintf("%s %q is %d bytes long, over the PostgreSQL limit of %d%s", what, name, len(name), maxIdentifier, hint))
 		}
 	}
 	type owner struct {
@@ -149,7 +151,7 @@ func checkNames(schema *readxml.Schema) error {
 	names := make(map[string]owner)
 	unique := func(line int, what, name string) {
 		if other, ok := names[name]; ok {
-			errs = append(errs, at(schema, line)+fmt.Sprintf("%s %q 和第 %d 行的%s重名（表、主键、索引在一个 schema 里共用名字）", what, name, other.line, other.what))
+			errs = append(errs, at(schema, line)+fmt.Sprintf("%s %q has the same name as the %s on line %d (tables, primary keys and indexes share names in a schema)", what, name, other.what, other.line))
 			return
 		}
 		names[name] = owner{what, line}
@@ -157,28 +159,96 @@ func checkNames(schema *readxml.Schema) error {
 
 	tooLong(1, "schema", schema.Schema, "")
 	for _, t := range schema.Tables {
-		tooLong(t.Line, "表名", t.Name, "")
-		unique(t.Line, "表", t.Name)
+		tooLong(t.Line, "table name", t.Name, "")
+		unique(t.Line, "table", t.Name)
 		if bean, err := readxml.FindBean(schema, t.Bean); err == nil {
 			for _, v := range bean.Variables {
-				tooLong(v.Line, "列名", readxml.SnakeCase(v.Name), "")
+				tooLong(v.Line, "column name", readxml.SnakeCase(v.Name), "")
 			}
 		}
 		if t.PrimaryKey != nil {
 			name := primaryKeyName(t)
-			tooLong(t.PrimaryKey.Line, "主键名", name, "，用 <primaryKey name=\"...\"> 起一个短的")
-			unique(t.PrimaryKey.Line, "主键", name)
+			tooLong(t.PrimaryKey.Line, "primary key name", name, "; set a shorter one with <primaryKey name=\"...\">")
+			unique(t.PrimaryKey.Line, "primary key", name)
 		}
 		for _, index := range t.Indexes {
 			name := indexName(t, index)
-			tooLong(index.Line, "索引名", name, "，用 <index name=\"...\"> 起一个短的")
-			unique(index.Line, "索引", name)
+			tooLong(index.Line, "index name", name, "; set a shorter one with <index name=\"...\">")
+			unique(index.Line, "index", name)
+		}
+	}
+	// 分区由服务建（生成的 CreatePartitions），名字是 <表名>_YYYYMMDD
+	for _, t := range schema.Tables {
+		if t.Partition == nil {
+			continue
+		}
+		tooLong(t.Line, "partition name", t.Name+"_00000000", "; use a shorter table name")
+	}
+	if len(errs) > 0 {
+		return errors.New(strings.Join(errs, "\n"))
+	}
+	return nil
+}
+
+// checkPartitions 检查分区表的写法（readxml.CheckPartition），所有问题一次报出来。
+func checkPartitions(schema *readxml.Schema) error {
+	var errs []string
+	for _, t := range schema.Tables {
+		if t.Partition == nil {
+			continue
+		}
+		bean, err := readxml.FindBean(schema, t.Bean)
+		if err != nil {
+			continue // 后面生成这张表时会报
+		}
+		if t.PrimaryKey == nil {
+			errs = append(errs, at(schema, t.Line)+fmt.Sprintf("table %s: missing <primaryKey>", t.Name))
+		}
+		for _, p := range readxml.CheckPartition(bean, t) {
+			errs = append(errs, at(schema, p.Line)+fmt.Sprintf("table %s: %s", t.Name, p.Message))
 		}
 	}
 	if len(errs) > 0 {
 		return errors.New(strings.Join(errs, "\n"))
 	}
 	return nil
+}
+
+// partitionKey 是分区表的分区键，和 pg_get_partkeydef 的写法一样；普通表为空。
+func partitionKey(table readxml.Table) string {
+	if table.Partition == nil {
+		return ""
+	}
+	return "RANGE (" + quoteIdent(readxml.SnakeCase(table.Partition.Variable)) + ")"
+}
+
+// normalizePartitionKey 去掉引号再比：pg_get_partkeydef 只给需要引号的列名加引号。
+func normalizePartitionKey(s string) string { return strings.ReplaceAll(s, `"`, "") }
+
+// checkPartitionKey 核对库里的表是不是按 pdb.xml 写的那样分区。PostgreSQL 不能把已有的表改成（或改掉）分区表，
+// 对不上只能人工重建、搬数据。
+func checkPartitionKey(schema *readxml.Schema, table readxml.Table, dbTable *DBTable) error {
+	want := partitionKey(table)
+	if normalizePartitionKey(dbTable.Partition) == normalizePartitionKey(want) {
+		return nil
+	}
+	show := func(s string) string {
+		if s == "" {
+			return "not partitioned"
+		}
+		return "PARTITION BY " + s
+	}
+	return fmt.Errorf("%stable %s partition mismatch: db=%s xml=%s (the partitioning of an existing table cannot be changed; create a new table and move the data)",
+		at(schema, table.Line), table.Name, show(dbTable.Partition), show(want))
+}
+
+// snakeColumns 把变量名换成列名。
+func snakeColumns(variables []string) []string {
+	columns := make([]string, len(variables))
+	for i, v := range variables {
+		columns[i] = readxml.SnakeCase(v)
+	}
+	return columns
 }
 
 // generate 读出库里 schema 下现有的表结构，生成 DDL。
@@ -193,7 +263,7 @@ func generate(ctx context.Context, schema *readxml.Schema, conn *pgx.Conn) (stri
 // tablesFromSchema 返回 base 这份 pdb.xml 用 genddl 建出来的库里 schemaName 下的表结构，和 inspectDatabase 读出来的一样
 // （TestTablesFromSchemaMatchDatabase 核对）：-base 不连库时拿它当库里现有的。base 的 schema 不是 schemaName 时那里没有表。
 func tablesFromSchema(base *readxml.Schema, schemaName string) (map[string]*DBTable, error) {
-	if err := checkNames(base); err != nil {
+	if err := cmp.Or(checkNames(base), checkPartitions(base)); err != nil {
 		return nil, err
 	}
 	result := make(map[string]*DBTable)
@@ -205,7 +275,12 @@ func tablesFromSchema(base *readxml.Schema, schemaName string) (map[string]*DBTa
 		if err != nil {
 			return nil, fmt.Errorf("%stable %s: %w", at(base, table.Line), table.Name, err)
 		}
-		dbTable := &DBTable{Name: table.Name, Columns: make(map[string]DBColumn), Indexes: make(map[string]DBIndex)}
+		dbTable := &DBTable{
+			Name:      table.Name,
+			Columns:   make(map[string]DBColumn),
+			Indexes:   make(map[string]DBIndex),
+			Partition: partitionKey(table),
+		}
 		for _, v := range bean.Variables {
 			columnType, _, err := sqlType(v.Type)
 			if err != nil {
@@ -219,7 +294,7 @@ func tablesFromSchema(base *readxml.Schema, schemaName string) (map[string]*DBTa
 			}
 		}
 		if table.PrimaryKey != nil {
-			name, columns := primaryKeyName(table), []string{readxml.SnakeCase(table.PrimaryKey.Variable)}
+			name, columns := primaryKeyName(table), snakeColumns(table.PrimaryKey.Variables())
 			dbTable.PrimaryKey = &DBPrimaryKey{Name: name, Columns: columns}
 			// 主键约束自带一个同名的唯一索引，inspectDatabase 读索引时也会读到它
 			dbTable.Indexes[name] = DBIndex{Name: name, Unique: true, Columns: columns}
@@ -239,7 +314,7 @@ func tablesFromSchema(base *readxml.Schema, schemaName string) (map[string]*DBTa
 
 // generateFrom 按库里现有的表结构 dbTables 生成 DDL。输出包在 BEGIN / COMMIT 里：中途有一条失败，整个脚本都不生效。
 func generateFrom(schema *readxml.Schema, dbTables map[string]*DBTable) (string, error) {
-	if err := checkNames(schema); err != nil {
+	if err := cmp.Or(checkNames(schema), checkPartitions(schema)); err != nil {
 		return "", err
 	}
 
@@ -293,11 +368,17 @@ func inspectDatabase(ctx context.Context, conn *pgx.Conn, schemaName string) (ma
 	rows, err := conn.Query(
 		ctx,
 		`
-SELECT table_name
-FROM information_schema.tables
-WHERE table_schema = $1
-  AND table_type = 'BASE TABLE'
-ORDER BY table_name
+SELECT t.table_name, COALESCE(pg_get_partkeydef(c.oid), '')
+FROM information_schema.tables t
+JOIN pg_namespace n
+	ON n.nspname = t.table_schema
+JOIN pg_class c
+	ON c.relnamespace = n.oid
+	AND c.relname = t.table_name
+WHERE t.table_schema = $1
+  AND t.table_type = 'BASE TABLE'
+  AND NOT c.relispartition
+ORDER BY t.table_name
 `,
 		schemaName,
 	)
@@ -306,17 +387,18 @@ ORDER BY table_name
 	}
 
 	for rows.Next() {
-		var tableName string
+		var tableName, partition string
 
-		if err := rows.Scan(&tableName); err != nil {
+		if err := rows.Scan(&tableName, &partition); err != nil {
 			rows.Close()
 			return nil, err
 		}
 
 		result[tableName] = &DBTable{
-			Name:    tableName,
-			Columns: make(map[string]DBColumn),
-			Indexes: make(map[string]DBIndex),
+			Name:      tableName,
+			Columns:   make(map[string]DBColumn),
+			Indexes:   make(map[string]DBIndex),
+			Partition: partition,
 		}
 	}
 
@@ -334,7 +416,13 @@ ORDER BY table_name
 SELECT
 	table_name,
 	column_name,
-	data_type,
+	-- pgvector 的列 data_type 是 USER-DEFINED，维数在 atttypmod 里（没写维数是 -1）
+	CASE WHEN udt_name = 'vector' THEN (
+		SELECT 'vector(' || a.atttypmod || ')'
+		FROM pg_attribute a
+		WHERE a.attrelid = format('%I.%I', table_schema, table_name)::regclass
+		  AND a.attname = column_name
+	) ELSE data_type END,
 	is_nullable,
 	is_identity
 FROM information_schema.columns
@@ -472,7 +560,7 @@ LEFT JOIN pg_attribute a
 	AND a.attnum = k.attnum
 WHERE n.nspname = $1
   AND t.relkind IN ('r', 'p')
-  AND i.relkind = 'i'
+  AND i.relkind IN ('i', 'I') -- I 是分区父表上的索引
 GROUP BY
 	t.relname,
 	i.relname,
@@ -551,6 +639,9 @@ func generateMissingTableDDL(b *strings.Builder, schema *readxml.Schema, table r
 			v.Name == table.PrimaryKey.Variable &&
 			table.PrimaryKey.AutoIncrement {
 			// 自增主键由 IDENTITY 负责生成，不设置 DEFAULT
+			defaultValue = ""
+		}
+		if defaultValue == "" {
 			fmt.Fprintf(
 				b,
 				"\t%s %s NOT NULL",
@@ -574,7 +665,14 @@ func generateMissingTableDDL(b *strings.Builder, schema *readxml.Schema, table r
 		b.WriteString("\n")
 	}
 
-	b.WriteString(");\n\n")
+	b.WriteString(")")
+	if key := partitionKey(table); key != "" {
+		b.WriteString(" PARTITION BY " + key)
+	}
+	b.WriteString(";\n\n")
+	if table.Partition != nil {
+		b.WriteString("-- Parent table only. The service creates the partitions with the generated CreatePartitions; an insert fails if no partition covers its time.\n\n")
+	}
 
 	// PRIMARY KEY / IDENTITY
 	if table.PrimaryKey != nil {
@@ -624,7 +722,7 @@ func generatePrimaryKeyDDL(
 		fmt.Sprintf(
 			"ADD CONSTRAINT %s PRIMARY KEY (%s)",
 			quoteIdent(primaryKeyName(table)),
-			quoteIdent(readxml.SnakeCase(pk.Variable)),
+			strings.Join(quoteIdents(snakeColumns(pk.Variables())), ", "),
 		),
 	)
 
@@ -700,7 +798,7 @@ func indexDefinition(schema *readxml.Schema, table readxml.Table, index readxml.
 	}
 
 	if index.Method == "" {
-		return nil, "", fmt.Errorf("table %s: 部分索引（where=%q）要用 method 指定名字", table.Name, index.Where)
+		return nil, "", fmt.Errorf("table %s: partial index (where=%q) needs a method name", table.Name, index.Where)
 	}
 	if table.PrimaryKey == nil {
 		return nil, "", fmt.Errorf("table %s has no primary key", table.Name)
@@ -714,7 +812,7 @@ func indexDefinition(schema *readxml.Schema, table readxml.Table, index readxml.
 		return nil, "", fmt.Errorf("table %s: %w", table.Name, err)
 	}
 	if len(columns) == 0 {
-		columns = []string{readxml.SnakeCase(table.PrimaryKey.Variable)}
+		columns = snakeColumns(table.PrimaryKey.Variables())
 	}
 	return columns, readxml.WhereSQL(conds, quoteIdent), nil
 }
@@ -751,7 +849,7 @@ func primaryKeyName(table readxml.Table) string {
 	return fmt.Sprintf(
 		"pk_%s_%s",
 		table.Name,
-		readxml.SnakeCase(table.PrimaryKey.Variable),
+		strings.Join(snakeColumns(table.PrimaryKey.Variables()), "_"),
 	)
 }
 
@@ -759,6 +857,10 @@ func generateAlterDDL(b *strings.Builder, schema *readxml.Schema, table readxml.
 	bean, err := readxml.FindBean(schema, table.Bean)
 	if err != nil {
 		return fmt.Errorf("%stable %s: %w", at(schema, table.Line), table.Name, err)
+	}
+
+	if err := checkPartitionKey(schema, table, dbTable); err != nil {
+		return err
 	}
 
 	// ------------------------------------------------------------
@@ -775,6 +877,11 @@ func generateAlterDDL(b *strings.Builder, schema *readxml.Schema, table readxml.
 			columnType, defaultValue, err := sqlType(variable.Type)
 			if err != nil {
 				return err
+			}
+
+			if defaultValue == "" {
+				return fmt.Errorf("%stable %s column %s: cannot add a %s column to an existing table because it has no default value; add it and fill it by hand, then run genddl again",
+					at(schema, variable.Line), table.Name, columnName, columnType)
 			}
 
 			addColumns = append(
@@ -829,7 +936,7 @@ func generateAlterDDL(b *strings.Builder, schema *readxml.Schema, table readxml.
 				return fmt.Errorf("%stable %s primary key name mismatch: db=%s xml=%s", at(schema, table.PrimaryKey.Line), table.Name, dbTable.PrimaryKey.Name, primaryKeyName(table))
 			}
 
-			expected := []string{readxml.SnakeCase(table.PrimaryKey.Variable)}
+			expected := snakeColumns(table.PrimaryKey.Variables())
 
 			if !slices.Equal(dbTable.PrimaryKey.Columns, expected) {
 				return fmt.Errorf("%stable %s primary key columns mismatch: db=%v xml=%v", at(schema, table.PrimaryKey.Line), table.Name, dbTable.PrimaryKey.Columns, expected)
@@ -940,12 +1047,23 @@ func sqlType(goType string) (columnType string, defaultValue string, err error) 
 		return "DOUBLE PRECISION", "0", nil
 
 	default:
+		if _, ok := readxml.VectorDims(goType); ok {
+			return goType, "", nil // pgvector 的类型，没有合理的默认值
+		}
 		return "", "", fmt.Errorf("unsupported Go type %q", goType)
 	}
 }
 
 func quoteIdent(s string) string {
 	return `"` + strings.ReplaceAll(s, `"`, `""`) + `"`
+}
+
+func quoteIdents(names []string) []string {
+	quoted := make([]string, len(names))
+	for i, name := range names {
+		quoted[i] = quoteIdent(name)
+	}
+	return quoted
 }
 
 func normalizeDBType(s string) string {

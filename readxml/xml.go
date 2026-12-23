@@ -47,6 +47,9 @@ type Schema struct {
 
 	ShowSQL bool
 
+	// SlowSQLMs 执行时间达到它的语句记 Warn 日志，失败的记 Error，不需要打开 showSQL；0 表示不记（dbpool.Config.SlowSQL）。
+	SlowSQLMs int
+
 	AppName string
 
 	Beans  []Bean
@@ -73,10 +76,12 @@ type Table struct {
 	Lock       string
 	PrimaryKey *PrimaryKey
 	Indexes    []Index
+	Partition  *Partition // 非 nil 是分区的只追加表，见 CheckPartition
 	Line       int
 }
 
 type PrimaryKey struct {
+	// Variable 是主键的列。只有分区表可以写几列（逗号分隔），见 Variables。
 	Variable      string
 	AutoIncrement bool
 	Start         int64
@@ -85,6 +90,9 @@ type PrimaryKey struct {
 	Name string
 	Line int
 }
+
+// Variables 是主键的各列。
+func (pk *PrimaryKey) Variables() []string { return SplitTrimSpace(pk.Variable) }
 
 type Index struct {
 	Variable string
@@ -147,40 +155,47 @@ func ParseWhere(bean *Bean, primaryKey, where string) ([]Condition, error) {
 		name, value, ok := strings.Cut(part, "=")
 		name, value = strings.TrimSpace(name), strings.TrimSpace(value)
 		if !ok || name == "" || value == "" {
-			return nil, fmt.Errorf("where %q: %q 不是 变量=常量", where, part)
+			return nil, fmt.Errorf("where %q: %q is not in the form variable=constant", where, part)
 		}
 		typ, ok := types[name]
 		switch {
 		case !ok:
-			return nil, fmt.Errorf("where %q: 变量 %q 不在 bean 里", where, name)
+			return nil, fmt.Errorf("where %q: variable %q is not in the bean", where, name)
 		case name == primaryKey:
-			return nil, fmt.Errorf("where %q: 不能用主键 %q", where, name)
+			return nil, fmt.Errorf("where %q: the primary key %q cannot be used", where, name)
 		case seen[name]:
-			return nil, fmt.Errorf("where %q: 变量 %q 重复", where, name)
+			return nil, fmt.Errorf("where %q: duplicate variable %q", where, name)
 		}
 		seen[name] = true
 		c := Condition{Variable: name, Column: SnakeCase(name)}
 		switch {
 		case typ == "bool":
 			if value != "true" && value != "false" {
-				return nil, fmt.Errorf("where %q: bool 变量 %q 只能等于 true 或 false", where, name)
+				return nil, fmt.Errorf("where %q: bool variable %q must be true or false", where, name)
 			}
 			c.Value, c.Bool = value, true
 		case intBits[typ] > 0:
 			n, err := strconv.ParseInt(value, 10, intBits[typ])
 			if err != nil {
-				return nil, fmt.Errorf("where %q: %q 不是 %s 范围内的整数", where, value, typ)
+				return nil, fmt.Errorf("where %q: %q is not an integer in the range of %s", where, value, typ)
 			}
 			c.Value = strconv.FormatInt(n, 10)
 		default:
-			return nil, fmt.Errorf("where %q: 变量 %q 是 %s，只支持 bool 和整数", where, name, typ)
+			return nil, fmt.Errorf("where %q: variable %q is %s; only bool and integer types are supported", where, name, typ)
 		}
 		conds = append(conds, c)
 	}
 	if len(conds) == 0 {
-		return nil, fmt.Errorf("where 为空")
+		return nil, fmt.Errorf("where is empty")
 	}
 	return conds, nil
+}
+
+// VectorDims 返回类型 vector(N) 的维数。N 是 1 到 16000（pgvector 的上限），括号里外都不能有空格。
+func VectorDims(typ string) (dims int, ok bool) {
+	s, ok := strings.CutPrefix(typ, "vector(")
+	n, err := strconv.Atoi(strings.TrimSuffix(s, ")"))
+	return n, ok && err == nil && n >= 1 && n <= 16000 && typ == fmt.Sprintf("vector(%d)", n)
 }
 
 var (

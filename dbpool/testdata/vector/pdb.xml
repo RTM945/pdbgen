@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- 向量列的集成测试（dbpool/vector_test.go）用的表。schema 是测试专用的，测试自己建、自己删；
+     改了这里要重新生成：go run ./gen/bean -schema ./dbpool/testdata/vector/pdb.xml -->
+<pdb schema="pdbgen_vector_test">
+    <bean name="UserMemory">
+        <variable name="id" type="int64"/>
+        <variable name="uid" type="int64"/>
+        <variable name="text" type="string"/>
+        <variable name="embedding" type="vector(3)"/>
+    </bean>
+    <table name="user_memory" bean="UserMemory">
+        <primaryKey variable="id" autoIncrement="true"/>
+        <index variable="uid"/>
+    </table>
+</pdb>

@@ -1,7 +1,6 @@
 package dbpool
 
 import (
-	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -45,7 +44,7 @@ var (
 	ErrCommitUnknown = errors.New("dbpool: commit outcome unknown")
 )
 
-// Config 是连接池和事务的运行时参数。零值的字段用默认值：连接池的各项沿用 pgx 的默认值
+// Config 是连接池和事务的运行时参数。零值（和负数）的字段用默认值：连接池的各项沿用 pgx 的默认值
 // （URL 里的 pool_max_conns 等参数照常生效），超时为 0 表示不设。pdb.xml 里的写法见 SchemaConfig。
 type Config struct {
 	URL string // PostgreSQL 连接串
@@ -82,6 +81,10 @@ type Config struct {
 
 	// ShowSQL 把每条语句（参数换成字面量）记一条 Info 日志，落点见 SetLogger。
 	ShowSQL bool
+
+	// SlowSQL 大于 0 时，执行时间达到它的语句记一条 Warn，失败的语句记一条 Error，不需要打开 ShowSQL。
+	// 日志里有参数的字面量（同 ShowSQL）。
+	SlowSQL time.Duration
 }
 
 const defaultCommitTimeout = 30 * time.Second
@@ -106,31 +109,12 @@ func SchemaConfig(s *readxml.Schema) Config {
 		ServerTransactionTimeout:        ms(s.ServerTransactionTimeoutMs),
 		CommitTimeout:                   ms(s.CommitTimeoutMs),
 		ShowSQL:                         s.ShowSQL,
+		SlowSQL:                         ms(s.SlowSQLMs),
 	}
 }
 
-// poolConfig 把 Config 叠到 URL 解析出来的 pgx 配置上：只覆盖非零的字段。
+// poolConfig 把 Config 叠到 URL 解析出来的 pgx 配置上：只覆盖大于 0 的字段。
 func (c Config) poolConfig() (*pgxpool.Config, error) {
-	for _, f := range []struct {
-		name     string
-		negative bool
-	}{
-		{"MaxConns", c.MaxConns < 0},
-		{"MinConns", c.MinConns < 0},
-		{"MaxConnLifetime", c.MaxConnLifetime < 0},
-		{"MaxConnIdleTime", c.MaxConnIdleTime < 0},
-		{"HealthCheckPeriod", c.HealthCheckPeriod < 0},
-		{"StatementTimeout", c.StatementTimeout < 0},
-		{"IdleInTransactionSessionTimeout", c.IdleInTransactionSessionTimeout < 0},
-		{"LockTimeout", c.LockTimeout < 0},
-		{"TransactionTimeout", c.TransactionTimeout < 0},
-		{"ServerTransactionTimeout", c.ServerTransactionTimeout < 0},
-		{"CommitTimeout", c.CommitTimeout < 0},
-	} {
-		if f.negative {
-			return nil, fmt.Errorf("dbpool: Config.%s must not be negative", f.name)
-		}
-	}
 	if c.ServerTransactionTimeout > 0 && c.TransactionTimeout > 0 && c.ServerTransactionTimeout <= c.TransactionTimeout {
 		return nil, fmt.Errorf("dbpool: ServerTransactionTimeout %v must be greater than TransactionTimeout %v",
 			c.ServerTransactionTimeout, c.TransactionTimeout)
@@ -192,10 +176,13 @@ func New(ctx context.Context, cfg Config) (*DB, error) {
 		name:          cfg.Name,
 		beginSQL:      buildBeginSQL(cfg.StatementTimeout, cfg.IdleInTransactionSessionTimeout, cfg.LockTimeout, cfg.ServerTransactionTimeout),
 		budget:        cfg.TransactionTimeout,
-		commitTimeout: cmp.Or(cfg.CommitTimeout, defaultCommitTimeout),
+		commitTimeout: cfg.CommitTimeout,
 	}
-	if cfg.ShowSQL {
-		pc.ConnConfig.Tracer = sqlTracer{beginSQL: d.beginSQL}
+	if d.commitTimeout <= 0 {
+		d.commitTimeout = defaultCommitTimeout
+	}
+	if cfg.ShowSQL || cfg.SlowSQL > 0 {
+		pc.ConnConfig.Tracer = sqlTracer{beginSQL: d.beginSQL, showAll: cfg.ShowSQL, slow: cfg.SlowSQL}
 	}
 	if d.pool, err = pgxpool.NewWithConfig(ctx, pc); err != nil {
 		return nil, err
@@ -310,6 +297,13 @@ func overBudget(ctx context.Context, err error) bool {
 type Stats struct {
 	Procedures ProcedureStats
 
+	// ProcedureTime 是每次 Procedure 的耗时：从等池里的连接开始，到 COMMIT / ROLLBACK 有了结果，不含钩子。
+	// 不管什么结果都记一次，所以它的 Count 等于 Procedures 各项之和。
+	ProcedureTime Histogram
+
+	// LockTime 是拿咨询锁那条语句的耗时（一次往返加上等锁），拿到、没拿到都记；不加锁的 Procedure 不记。
+	LockTime Histogram
+
 	// Pool 是 pgxpool 的统计：连接数、借连接的次数和等待时间等。没有打开时为 nil。
 	Pool *pgxpool.Stat
 }
@@ -327,6 +321,8 @@ type ProcedureStats struct {
 // procedureCounters 由执行 Procedure 的各个 goroutine 不加锁地累加、ReadStats 读取，所以是 atomic。
 type procedureCounters struct {
 	committed, busy, timedOut, failed, panicked, unknown atomic.Uint64
+
+	procedureTime, lockTime histogram
 }
 
 // ReadStats 返回默认句柄的计数；没有打开时返回零值。
@@ -349,6 +345,9 @@ func (d *DB) Stats() Stats {
 			Panicked:  d.stats.panicked.Load(),
 			Unknown:   d.stats.unknown.Load(),
 		},
+		ProcedureTime: d.stats.procedureTime.snapshot(),
+		LockTime:      d.stats.lockTime.snapshot(),
+
 		Pool: d.pool.Stat(),
 	}
 }

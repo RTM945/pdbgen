@@ -41,7 +41,6 @@ func TestServerTransactionTimeoutMustExceedBudget(t *testing.T) {
 		{0, 0, true}, {5 * time.Second, 0, true}, {0, 5 * time.Second, true},
 		{5 * time.Second, 8 * time.Second, true},
 		{5 * time.Second, 5 * time.Second, false}, {5 * time.Second, time.Second, false},
-		{0, -1, false},
 	} {
 		_, err := Config{URL: "postgres://x@127.0.0.1/x", TransactionTimeout: tc.budget, ServerTransactionTimeout: tc.server}.poolConfig()
 		if (err == nil) != tc.ok {

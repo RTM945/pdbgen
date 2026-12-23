@@ -23,7 +23,12 @@ func parseSchema(t *testing.T, src string) *readxml.Schema {
 // TestPtableIsUpToDate 仓库里的 ptable 是由 pdb.xml 生成的最新结果，也没有残留的旧生成文件。
 // 改了 pdb.xml、模板或者生成器，都要重新生成：go run ./gen/bean -schema ./pdb.xml
 func TestPtableIsUpToDate(t *testing.T) {
-	const schemaFile = "../../pdb.xml"
+	for _, schemaFile := range []string{"../../pdb.xml", "../../dbpool/testdata/partition/pdb.xml", "../../dbpool/testdata/vector/pdb.xml"} {
+		t.Run(schemaFile, func(t *testing.T) { checkUpToDate(t, schemaFile) })
+	}
+}
+
+func checkUpToDate(t *testing.T, schemaFile string) {
 	schema, err := readxml.LoadSchema(schemaFile)
 	if err != nil {
 		t.Fatal(err)
@@ -36,7 +41,7 @@ func TestPtableIsUpToDate(t *testing.T) {
 	for name, want := range files {
 		got, err := os.ReadFile(filepath.Join(dir, name))
 		if err != nil || !bytes.Equal(got, want) {
-			t.Errorf("%s 不是最新的（err=%v），重新生成：go run ./gen/bean -schema ./pdb.xml", name, err)
+			t.Errorf("%s 不是最新的（err=%v），重新生成：go run ./gen/bean -schema %s", name, err, strings.TrimPrefix(schemaFile, "../../"))
 		}
 	}
 	stale, err := staleFiles(dir, files)
@@ -62,17 +67,16 @@ func TestGenerateAllReportsLines(t *testing.T) {
   <table name="Bad" bean="A">
     <primaryKey variable="id" autoIncrement="true"/>
   </table>
-  <table name="item_linux" bean="Nope"/>
+  <table name="item" bean="Nope"/>
 </pdb>`))
 	if err == nil {
 		t.Fatal("应该报错")
 	}
 	for _, want := range []string{
-		`pdb.xml:10: table "Bad": 表名只能用小写字母`,
-		`pdb.xml:13: table "item_linux": 生成的文件 item_linux.pdb.go 会被 Go 当成只在部分平台编译的文件`,
-		`pdb.xml:4: table "a": 列名 "type" 是 Go 关键字`,
-		`pdb.xml:8: table "a": 索引 (missing) 里的列 "missing" 不在 bean 里`,
-		`pdb.xml:13: table "item_linux": bean "Nope" 没有定义`,
+		`pdb.xml:10: table "Bad": the table name may only use lowercase letters`,
+		`pdb.xml:4: table "a": column name "type" is a Go keyword`,
+		`pdb.xml:8: table "a": index (missing): column "missing" is not in the bean`,
+		`pdb.xml:13: table "item": bean "Nope" is not defined`,
 	} {
 		if !strings.Contains(err.Error(), want) {
 			t.Errorf("错误里应该有 %q，实际:\n%v", want, err)
@@ -80,43 +84,8 @@ func TestGenerateAllReportsLines(t *testing.T) {
 	}
 }
 
-// TestGenerateAllRejectsCollidingNames 不同的表生成同一个包级名字：生成的包编不过，生成时就报出来。
-func TestGenerateAllRejectsCollidingNames(t *testing.T) {
-	_, err := generateAll(parseSchema(t, `<pdb>
-  <bean name="Mail"><variable name="id" type="int64"/><variable name="boxIdx" type="int32"/></bean>
-  <bean name="MailBox"><variable name="id" type="int64"/><variable name="idx" type="int32"/></bean>
-  <bean name="Other"><variable name="id" type="int64"/><variable name="x" type="int32"/></bean>
-  <table name="user_mail" bean="Mail"><primaryKey variable="id" autoIncrement="true"/></table>
-  <table name="mail_box" bean="MailBox"><primaryKey variable="id" autoIncrement="true"/></table>
-  <table name="user__mail" bean="Other"><primaryKey variable="id" autoIncrement="true"/></table>
-</pdb>`))
-	if err == nil {
-		t.Fatal("应该报错")
-	}
-	for _, want := range []string{"都生成了 dirtyMailBoxIdx", "都生成了 UserMailTable"} {
-		if !strings.Contains(err.Error(), want) {
-			t.Errorf("错误里应该有 %q，实际:\n%v", want, err)
-		}
-	}
-}
-
-// TestFileNamesBuildEverywhere 生成的文件名不能带平台后缀；_test 结尾的表名不会变成测试文件。
-func TestFileNamesBuildEverywhere(t *testing.T) {
-	for name, want := range map[string]bool{
-		"user_mail.pdb.go":    true,
-		"ab_test.pdb.go":      true, // 以前生成 ab_test.go，被当成测试文件，整张表从构建里消失
-		"item_linux.pdb.go":   false,
-		"item_windows.pdb.go": false,
-		"item_amd64.pdb.go":   false,
-		"item_js_wasm.pdb.go": false,
-		"_hidden.pdb.go":      false,
-		"linux_item.pdb.go":   true,
-		"item_linuxes.pdb.go": true,
-	} {
-		if got := buildsEverywhere(name); got != want {
-			t.Errorf("buildsEverywhere(%q) = %v，期望 %v", name, got, want)
-		}
-	}
+// TestFileNameIsNotTest _test 结尾的表名不能生成测试文件，否则整张表从构建里消失。
+func TestFileNameIsNotTest(t *testing.T) {
 	if strings.HasSuffix(fileName("ab_test"), "_test.go") {
 		t.Fatal("_test 结尾的表名不能生成测试文件")
 	}
@@ -207,5 +176,41 @@ func TestRunWritesNextToSchema(t *testing.T) {
 	}
 	if log.Len() != 0 {
 		t.Fatalf("内容没变，第二次不应该写任何文件，实际:\n%s", log.String())
+	}
+}
+
+// TestVectorColumnErrors 向量列写错的地方都报出来。
+func TestVectorColumnErrors(t *testing.T) {
+	_, err := generateAll(parseSchema(t, `<pdb>
+  <bean name="A">
+    <variable name="id" type="int64"/>
+    <variable name="e" type="vector(3)"/>
+    <variable name="f" type="vector(0)"/>
+  </bean>
+  <table name="a" bean="A">
+    <primaryKey variable="id" autoIncrement="true"/>
+    <index variable="e"/>
+  </table>
+  <bean name="B">
+    <variable name="uid" type="int64"/>
+    <variable name="createdAt" type="int64"/>
+    <variable name="e" type="vector(3)"/>
+  </bean>
+  <table name="b" bean="B">
+    <primaryKey variable="uid,createdAt"/>
+    <partition variable="createdAt" days="30"/>
+  </table>
+</pdb>`))
+	if err == nil {
+		t.Fatal("应该报错")
+	}
+	for _, want := range []string{
+		`pdb.xml:5: table "a": column "f" has unsupported type "vector(0)"`,
+		`pdb.xml:9: table "a": index (e): vector column "e" cannot be in an index`,
+		`pdb.xml:14: table "b": column "e": vector columns are not supported in partitioned tables`,
+	} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("错误里应该有 %q，实际:\n%v", want, err)
+		}
 	}
 }

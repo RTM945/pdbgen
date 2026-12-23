@@ -75,25 +75,25 @@ func TestParseSchemaRejects(t *testing.T) {
     <primaryKey variable="id" autoIncrement="true"/>
     <index variable="id" uniqe="true"/>
   </table>
-</pdb>`, []string{"pdb.xml:5: <index> 不认识的属性 uniqe，是不是 unique？"}},
+</pdb>`, []string{"pdb.xml:5: <index> has an unknown attribute uniqe"}},
 		{"根元素的属性拼错", `<pdb poolMaxConn="3" statementTimeoutMS="10">` + validTable + `</pdb>`, []string{
-			"pdb.xml:1: <pdb> 不认识的属性 poolMaxConn，是不是 poolMaxConns？",
-			"<pdb> 不认识的属性 statementTimeoutMS，是不是 statementTimeoutMs？",
+			"pdb.xml:1: <pdb> has an unknown attribute poolMaxConn",
+			"<pdb> has an unknown attribute statementTimeoutMS",
 		}},
-		{"完全不认识的属性", `<pdb sensitive="true">` + validTable + `</pdb>`, []string{"不认识的属性 sensitive"}},
+		{"完全不认识的属性", `<pdb sensitive="true">` + validTable + `</pdb>`, []string{"unknown attribute sensitive"}},
 		{"元素名写错", `<pdb>` + validTable + `<table name="t" bean="Probe"><indexes variable="uid"/></table></pdb>`,
-			[]string{"<table> 里不认识的元素 <indexes>"}},
-		{"pdb 下不认识的元素", `<pdb><beans/></pdb>`, []string{"pdb.xml:1: <pdb> 里不认识的元素 <beans>"}},
-		{"整数写错", `<pdb poolMaxConns="abc">` + validTable + `</pdb>`, []string{`<pdb> 的属性 poolMaxConns="abc" 不是合法的整数`}},
+			[]string{"unknown element <indexes> in <table>"}},
+		{"pdb 下不认识的元素", `<pdb><beans/></pdb>`, []string{"pdb.xml:1: unknown element <beans> in <pdb>"}},
+		{"整数写错", `<pdb poolMaxConns="abc">` + validTable + `</pdb>`, []string{`<pdb> attribute poolMaxConns="abc" is not a valid integer`}},
 		{"整数越界", `<pdb poolMaxConns="3000000000">` + validTable + `</pdb>`, []string{"poolMaxConns"}},
-		{"布尔值写错", `<pdb showSQL="yes">` + validTable + `</pdb>`, []string{`showSQL="yes" 不是合法的布尔值`}},
-		{"缺少属性", `<pdb><bean name="Probe"><variable name="id"/></bean></pdb>`, []string{"<variable> 缺少属性 type"}},
-		{"属性为空", `<pdb><bean name=""/></pdb>`, []string{"<bean> 缺少属性 name"}},
+		{"布尔值写错", `<pdb showSQL="yes">` + validTable + `</pdb>`, []string{`showSQL="yes" is not a valid boolean`}},
+		{"缺少属性", `<pdb><bean name="Probe"><variable name="id"/></bean></pdb>`, []string{"<variable> is missing attribute type"}},
+		{"属性为空", `<pdb><bean name=""/></pdb>`, []string{"<bean> is missing attribute name"}},
 		{"两个主键", `<pdb><table name="t" bean="B"><primaryKey variable="id"/>
-<primaryKey variable="id"/></table></pdb>`, []string{`pdb.xml:2: <table name="t"> 有多个 <primaryKey>`}},
+<primaryKey variable="id"/></table></pdb>`, []string{`pdb.xml:2: <table name="t"> has more than one <primaryKey>`}},
 		{"叶子元素有子元素", `<pdb><bean name="B"><variable name="id" type="int64"><x/></variable></bean></pdb>`,
-			[]string{"<variable> 里不能有子元素 <x>"}},
-		{"根元素不对", `<xdb/>`, []string{"根元素应该是 <pdb>，实际是 <xdb>"}},
+			[]string{"<variable> cannot contain <x>"}},
+		{"根元素不对", `<xdb/>`, []string{"the root element must be <pdb>, got <xdb>"}},
 		{"XML 语法错误", "<pdb>\n<bean name=\"B\">\n</pdb>", []string{"pdb.xml", "line 3"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -145,16 +145,14 @@ func TestParseSchemaLineOfMultilineTag(t *testing.T) {
 	}
 }
 
-func TestDistance(t *testing.T) {
-	for _, tc := range []struct {
-		a, b string
-		want int
-	}{
-		{"", "", 0}, {"unique", "unique", 0}, {"uniqe", "unique", 1}, {"poolMaxConn", "poolMaxConns", 1},
-		{"abc", "", 3}, {"kitten", "sitting", 3},
+func TestVectorDims(t *testing.T) {
+	for typ, want := range map[string]int{
+		"vector(1)": 1, "vector(16000)": 16000,
+		"vector": 0, "vector()": 0, "vector(0)": 0, "vector(-1)": 0, "vector(16001)": 0, "vector( 3)": 0, "vector(03)": 0, "vector(3": 0, "int64": 0,
 	} {
-		if got := distance(tc.a, tc.b); got != tc.want {
-			t.Errorf("distance(%q, %q) = %d，期望 %d", tc.a, tc.b, got, tc.want)
+		dims, ok := VectorDims(typ)
+		if ok != (want > 0) || ok && dims != want {
+			t.Errorf("VectorDims(%q) = %d, %v，期望 %d", typ, dims, ok, want)
 		}
 	}
 }

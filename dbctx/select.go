@@ -12,8 +12,8 @@ import (
 type SelectTable[R Flusher] struct {
 	Table  string // 表名：身份表、CheckPredicate、报错用
 	DBName string
-	Head   string // SELECT <全部列> FROM <表>
-	PK     string // 主键列，已加引号：排序列有相同值时按它排
+	Head   string   // SELECT <全部列> FROM <表>
+	PK     []string // 主键的各列，已加引号：排序列有相同值时按它们排
 	Scan   func(Scanner) (R, error)
 }
 
@@ -52,18 +52,18 @@ func (s Select[R]) bound(step, op string, v any) Select[R] {
 	switch op {
 	case ">", ">=":
 		if s.lowerOp != "" {
-			panic(fmt.Sprintf("pdbgen: %s: %s 已经有下界 %s %v，%s 不能再加 %s %v（一个下界、一个上界）",
+			panic(fmt.Sprintf("pdbgen: %s: %s already has a lower bound %s %v, so %s cannot add %s %v (only one lower and one upper bound are allowed)",
 				s.table.Table, s.column, s.lowerOp, s.lower, step, op, v))
 		}
 		s.lowerOp, s.lower = op, v
 	case "<", "<=":
 		if s.upperOp != "" {
-			panic(fmt.Sprintf("pdbgen: %s: %s 已经有上界 %s %v，%s 不能再加 %s %v（一个下界、一个上界）",
+			panic(fmt.Sprintf("pdbgen: %s: %s already has an upper bound %s %v, so %s cannot add %s %v (only one lower and one upper bound are allowed)",
 				s.table.Table, s.column, s.upperOp, s.upper, step, op, v))
 		}
 		s.upperOp, s.upper = op, v
 	default:
-		panic(fmt.Sprintf("pdbgen: %s: %s 的运算符只能是 >、>=、<、<=，实际 %q（等值条件写在 SelectByXxx 的参数里）",
+		panic(fmt.Sprintf("pdbgen: %s: the operator of %s must be >, >=, < or <=, got %q (for equality, use the SelectByXxx arguments)",
 			s.table.Table, step, op))
 	}
 	return s
@@ -82,9 +82,9 @@ type Ordered[R Flusher] struct {
 }
 
 // Desc 改成倒序：ORDER BY <列> DESC, <主键> DESC。
-func (o Ordered[R]) Desc() Descending[R] {
+func (o Ordered[R]) Desc() Ordered[R] {
 	o.desc = true
-	return Descending[R]{o}
+	return o
 }
 
 // Limit 最多返回 n 行（LIMIT n），n 必须大于 0。之后只能 List。
@@ -102,18 +102,6 @@ func (o Ordered[R]) First() R {
 	return zero
 }
 
-// Descending 是 Desc 之后的查询。
-type Descending[R Flusher] struct{ o Ordered[R] }
-
-// Limit 同 Ordered.Limit。
-func (d Descending[R]) Limit(n int) Limited[R] { return d.o.Limit(n) }
-
-// List 同 Ordered.List。
-func (d Descending[R]) List() []R { return d.o.List() }
-
-// First 同 Ordered.First。
-func (d Descending[R]) First() R { return d.o.First() }
-
 // Limited 是 Limit 之后的查询，只能 List：First 自己就是 LIMIT 1。
 type Limited[R Flusher] struct {
 	o Ordered[R]
@@ -125,7 +113,7 @@ func (l Limited[R]) List() []R { return l.o.run(l.n) }
 
 func checkLimit(table string, n int) int {
 	if n <= 0 {
-		panic(fmt.Sprintf("pdbgen: %s: Limit(%d)：n 必须大于 0；不限行数就不写 Limit", table, n))
+		panic(fmt.Sprintf("pdbgen: %s: Limit(%d): n must be greater than 0; for no limit, leave out Limit", table, n))
 	}
 	return n
 }
@@ -179,8 +167,10 @@ func (o Ordered[R]) query(limit int) (string, []any) {
 		dir = " DESC"
 	}
 	sb.WriteString(" ORDER BY " + s.column + dir)
-	if s.column != s.table.PK {
-		sb.WriteString(", " + s.table.PK + dir) // 排序列有相同值时按主键排，结果顺序是确定的
+	for _, pk := range s.table.PK { // 排序列有相同值时按主键排，结果顺序是确定的
+		if pk != s.column {
+			sb.WriteString(", " + pk + dir)
+		}
 	}
 	if limit > 0 {
 		sb.WriteString(" LIMIT " + param(limit))
@@ -199,8 +189,8 @@ func CheckNoPendingDelete(ctx context.Context, table string) {
 	for _, rec := range txn.Records() {
 		if rec.TableName() == table && rec.IsDeleted() {
 			panic(fmt.Sprintf(
-				"pdbgen: %s id=%d 在本事务里标记了删除、还没落库，不能再带 LIMIT 查 %s"+
-					"（删除的行被滤掉后返回不到 LIMIT 行，看起来像是没有下一页）；请把查询挪到删除之前",
+				"pdbgen: %s id=%d has an unsaved delete, so %s cannot be queried with LIMIT now: "+
+					"deleted rows are dropped from the result, so it could look like the last page. Run the query before the delete",
 				table, rec.Identity(), table,
 			))
 		}

@@ -78,8 +78,8 @@ func TestSQLErrorIsReturned(t *testing.T) {
 
 	var err error
 	msg := catchPanic(t, func() {
-		err = Procedure(t.Context(), ProcedureOptions{Timeout: 50 * time.Millisecond}, func(ctx context.Context) error {
-			<-ctx.Done() // 业务太慢，预算到期
+		err = Procedure(t.Context(), ProcedureOptions{Timeout: 500 * time.Millisecond}, func(ctx context.Context) error {
+			<-ctx.Done() // 业务太慢，预算到期。预算要够 BEGIN 用：BEGIN 就超时的话，错误里没有查询语句
 			ptable.UserRedEnvelopeTable.GetById(ctx, 1)
 			t.Error("查询出错之后不应该继续执行")
 			return nil
@@ -201,7 +201,7 @@ func TestOpenAppliesConfig(t *testing.T) {
 	}
 }
 
-// TestOpenRejectsBadConfig 负数和互相矛盾的配置直接报错，不打开连接池。
+// TestOpenRejectsBadConfig 互相矛盾的配置直接报错，不打开连接池。
 func TestOpenRejectsBadConfig(t *testing.T) {
 	reopen(t, func(*Config) {})
 	Close()
@@ -211,8 +211,6 @@ func TestOpenRejectsBadConfig(t *testing.T) {
 		cfg  Config
 		want string
 	}{
-		{Config{URL: url, MaxConns: -1}, "MaxConns"},
-		{Config{URL: url, CommitTimeout: -time.Second}, "CommitTimeout"},
 		{Config{URL: url, MaxConns: 2, MinConns: 3}, "MinConns"},
 		{Config{URL: "not a url"}, ""},
 	} {
@@ -231,16 +229,26 @@ func TestOpenRejectsBadConfig(t *testing.T) {
 	}
 }
 
+// TestNegativeConfigMeansUnset 负数当没配置，尤其是 CommitTimeout：不能让 COMMIT 一发出去就超时。
+func TestNegativeConfigMeansUnset(t *testing.T) {
+	reopen(t, func(c *Config) {
+		c.MaxConns, c.MinConns, c.CommitTimeout, c.TransactionTimeout = -1, -1, -time.Second, -time.Second
+	})
+	if err := WithTx(t.Context(), func(context.Context) error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // TestSchemaConfig pdb.xml 的属性换算成 Config：秒、毫秒；没写的属性是 0，也就是用默认值。
 func TestSchemaConfig(t *testing.T) {
 	c := SchemaConfig(&readxml.Schema{
 		URL: "postgres://x", PoolMaxConns: 9, PoolMaxConnLifetime: 60,
-		StatementTimeoutMs: 1500, TransactionTimeoutMs: 5000, CommitTimeoutMs: 2000,
+		StatementTimeoutMs: 1500, TransactionTimeoutMs: 5000, CommitTimeoutMs: 2000, SlowSQLMs: 200,
 		ShowSQL: true, AppName: "a",
 	})
 	if c.URL != "postgres://x" || c.MaxConns != 9 || c.MaxConnLifetime != time.Minute ||
 		c.StatementTimeout != 1500*time.Millisecond || c.TransactionTimeout != 5*time.Second ||
-		c.CommitTimeout != 2*time.Second || !c.ShowSQL || c.AppName != "a" {
+		c.CommitTimeout != 2*time.Second || c.SlowSQL != 200*time.Millisecond || !c.ShowSQL || c.AppName != "a" {
 		t.Fatalf("换算不对: %+v", c)
 	}
 	if c.HealthCheckPeriod != 0 || c.MinConns != 0 || c.LockTimeout != 0 {
@@ -313,10 +321,30 @@ func TestStats(t *testing.T) {
 	close(release)
 	wg.Wait()
 
+	// 钩子很慢：不算进耗时
+	_ = WithTx(ctx, func(ctx context.Context) error {
+		dbctx.AfterCommit(ctx, func(context.Context) { time.Sleep(2 * time.Second) })
+		return nil
+	})
+	_ = WithTx(ctx, func(ctx context.Context) error {
+		dbctx.AfterRollback(ctx, func(context.Context) { time.Sleep(2 * time.Second) })
+		return errors.New("business failed")
+	})
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	_ = WithTx(canceled, ok) // BEGIN 就失败
+
 	s := ReadStats()
-	want := ProcedureStats{Committed: 3, Failed: 1, Panicked: 1, TimedOut: 1, Busy: 1}
+	want := ProcedureStats{Committed: 4, Failed: 3, Panicked: 1, TimedOut: 1, Busy: 1}
 	if s.Procedures != want {
 		t.Fatalf("计数不对\n期望 %+v\n实际 %+v", want, s.Procedures)
+	}
+	// 每种结果都正好记一次耗时，加了锁的两次记了等锁
+	if s.ProcedureTime.Count != 10 || s.LockTime.Count != 2 {
+		t.Errorf("耗时的次数应该是 10 和 2，实际 %d 和 %d", s.ProcedureTime.Count, s.LockTime.Count)
+	}
+	if sum := s.ProcedureTime.Sum; sum < 20*time.Millisecond || sum >= 2*time.Second {
+		t.Errorf("总耗时应该包含等超时的 20ms，不包含钩子的 2s，实际 %v", sum)
 	}
 	if s.Pool == nil || s.Pool.MaxConns() <= 0 {
 		t.Fatalf("应该带上连接池的统计，实际 %+v", s.Pool)
@@ -336,7 +364,7 @@ func TestSetLoggerIsConcurrencySafe(t *testing.T) {
 		}
 	})
 	for range 100 {
-		logSQL(t.Context(), time.Now(), "SELECT 1", nil, nil)
+		sqlTracer{showAll: true}.logSQL(t.Context(), 0, "SELECT 1", nil, nil)
 	}
 	wg.Wait()
 }

@@ -49,8 +49,8 @@ pdb.xml ──readxml──┬─> gen/ddl  连库内省 → CREATE/ALTER DDL（
 
 - [pdb.xml](pdb.xml) 同时是生成配置和表结构定义：`bean` 声明字段（Go 类型），`table` 把 bean 映射到表名、主键、索引。运行时参数（连接池、各类超时、`showSQL`、`appName`）也在这里。
 - [readxml/](readxml/) 只负责读 `pdb.xml` 和命名转换；生成器的中间模型（`field` / `tableGen` / `queryMethod`）在 `gen/bean` 里。[readxml/parse.go](readxml/parse.go) 自己解析 XML（不用 `encoding/xml` 的 Unmarshal），每个元素的属性表就是允许的全部属性：不认识的元素和属性、写不对的值都报错，带 `文件:行号`，一次报全（design.md 第 4 节）。加属性就是在对应元素的属性表里加一项，结构体（[readxml/xml.go](readxml/xml.go)）同步加字段。
-- [gen/ddl/main.go](gen/ddl/main.go) 只做增量：缺的表/列/索引才生成 DDL；已存在的列只做校验（类型不符、XML 要求 NOT NULL 但库里可空 → 直接报错），**不存在任何修改列类型或 DROP 的逻辑**，主键/索引定义对不上也是报错而不是重建。输出包在 `BEGIN; ... COMMIT;` 里。`checkNames` 先检查所有标识符不超过 63 字节、表/主键/索引在 schema 里不重名（超长的用 `<index name="...">` / `<primaryKey name="...">` 起短名字）。连库用 `QueryExecModeExec`，经过 pgBouncer 也能用。`TestGenerateAgainstDatabase` 在真实 PG 的临时 schema 里跑完整流程（建表、再跑无事可做、加列加索引、定义不符报错），测完删掉 schema；每次建完还核对 `tablesFromSchema`（`-base` 用的、从 pdb.xml 推出来的表结构）和库里读出来的一样（主键自带的唯一索引也算一个索引）。`-base` 不连库：`generate` 是"读库 + `generateFrom`"，`-base` 换成"`tablesFromSchema(旧 xml)` + `generateFrom`"，生成逻辑同一份；`TestGenerateFromBase` 不要库。Go 类型映射：`int64→BIGINT`、`int32→INTEGER`、`int16/int8→SMALLINT`、`string→TEXT`、`bool→BOOLEAN`、`float32→REAL`、`float64→DOUBLE PRECISION`，非空列生成 `NOT NULL DEFAULT` 默认值（bool 默认 `false`，数值默认 `0`，文本默认 `''`）。
-- [gen/bean/main.go](gen/bean/main.go) + [gen/bean/template.go](gen/bean/template.go) 生成 `ptable/<表名>.pdb.go`。模板是 Go 源码里的一个字符串常量，生成后经 `gofmt` 格式化。框架不支持的 schema 在这里直接报错（规则见 [docs/design.md](docs/design.md) 第 4 节），不要为了兼容某种 schema 去放宽它；所有表的错误一次报出来，带 `pdb.xml:行号`。[gen/bean/output.go](gen/bean/output.go) 负责写文件：内容没变不写；删除输出目录里不再需要的生成文件（第一行是 `header` 的 `.go` 文件，包括以前的 `<表名>.go`），不碰手写文件；用 go/build 的规则检查文件名不带平台后缀（`buildsEverywhere`）；用 go/parser 解析生成结果，查出不同的表生成了同一个包级名字（`checkDeclarations`）。生成代码导入的 dbctx 路径从 readxml 的导入路径推出来（`dbctxImport`），模块改名不用改模板。
+- [gen/ddl/main.go](gen/ddl/main.go) 只做增量：缺的表/列/索引才生成 DDL；已存在的列只做校验（类型不符、XML 要求 NOT NULL 但库里可空 → 直接报错），**不存在任何修改列类型或 DROP 的逻辑**，主键/索引定义对不上也是报错而不是重建。输出包在 `BEGIN; ... COMMIT;` 里。`checkNames` 先检查所有标识符不超过 63 字节、表/主键/索引在 schema 里不重名（超长的用 `<index name="...">` / `<primaryKey name="...">` 起短名字）。连库用 `QueryExecModeExec`，经过 pgBouncer 也能用。`TestGenerateAgainstDatabase` 在真实 PG 的临时 schema 里跑完整流程（建表、再跑无事可做、加列加索引、定义不符报错），测完删掉 schema；每次建完还核对 `tablesFromSchema`（`-base` 用的、从 pdb.xml 推出来的表结构）和库里读出来的一样（主键自带的唯一索引也算一个索引）。`-base` 不连库：`generate` 是"读库 + `generateFrom`"，`-base` 换成"`tablesFromSchema(旧 xml)` + `generateFrom`"，生成逻辑同一份；`TestGenerateFromBase` 不要库。Go 类型映射：`int64→BIGINT`、`int32→INTEGER`、`int16/int8→SMALLINT`、`string→TEXT`、`bool→BOOLEAN`、`float32→REAL`、`float64→DOUBLE PRECISION`、`vector(N)→vector(N)`（pgvector，没有默认值，只能随建表一起建），非空列生成 `NOT NULL DEFAULT` 默认值（bool 默认 `false`，数值默认 `0`，文本默认 `''`）。
+- [gen/bean/main.go](gen/bean/main.go) + [gen/bean/template.go](gen/bean/template.go) 生成 `ptable/<表名>.pdb.go`。模板是 Go 源码里的一个字符串常量，生成后经 `gofmt` 格式化。框架不支持的 schema 在这里直接报错（规则见 [docs/design.md](docs/design.md) 第 4 节），不要为了兼容某种 schema 去放宽它；所有表的错误一次报出来，带 `pdb.xml:行号`。[gen/bean/output.go](gen/bean/output.go) 负责写文件：内容没变不写；删除输出目录里不再需要的生成文件（第一行是 `header` 的 `.go` 文件，包括以前的 `<表名>.go`），不碰手写文件。生成代码导入的 dbctx 路径从 readxml 的导入路径推出来（`dbctxImport`），模块改名不用改模板。
 
 生成代码对表结构的约定：
 
@@ -58,10 +58,13 @@ pdb.xml ──readxml──┬─> gen/ddl  连库内省 → CREATE/ALTER DDL（
 - 范围、排序、LIMIT 查询用 Select 链：`XxxTable.SelectByUid(ctx, uid).WhereSeq(">", since).OrderBySeq().Desc().Limit(n).List()`（`First()` 取一行），入口和每一步的类型按主键和普通索引的前缀生成，只带合法的下一步，写错的链编不过（`ptable/select_misuse_test.go`）；运算符写错、`Where` 和 `And` 同一边才在运行时 panic。实现在 `dbctx/select.go`，生成器里是 `selectEntry`。pdb.xml 不写查询，更复杂的照旧手写进 `ext_*.go`。带 LIMIT 时本事务有这张表还没落库的删除会 panic（`dbctx.CheckNoPendingDelete`）。规则见 [docs/design.md](docs/design.md) 第 4 节。
 - 部分索引：`<index variable="uid" where="state=0, flag=true" method="PendingByUid"/>` 生成 `ListPendingByUid`（unique 时 `Get` 前缀），`variable` 可省（索引建在主键上，查询无参数）。`where` 只支持 bool 和整数列，常量写进 SQL 而不是 `$n` 参数（否则规划器用不上部分索引）。规则见 [docs/design.md](docs/design.md) 第 4 节。
 - `<table lock="uid">`：每一行由 key 等于这一列的值的 bigint 咨询锁保护，生成的实体实现 `dbctx.Owned`，事务没持有这把锁时查出来的行只读（`SetXxx` / `Delete` panic）。归某个玩家的表都应该写，规则见 design.md 2.8。
-- 主键必须是 `int64` 且 `autoIncrement="true"`：不出现在 INSERT 的字段列表里，靠 `RETURNING id` 回填，也不参与 UPDATE。`primaryKey` 的 `start` / `step` 生成 `START WITH` / `INCREMENT BY`；只影响 identity 首次创建，已存在的 identity 不会被自动修改。
+- 分区的只追加表：`<partition variable="createdAt" days="30"/>`（可选 `start`），分区列是 int64、约定存 **unix 秒**，`days` 天一个分区，接着库里已有的分区往后切。主键可以写几列、必须含分区列、不能自增；插入后不能改、不能删；没给分区列等值的查询必须给范围（Select 链的 `CreatedAtBetween(from, to)`、`ListByXxx` 末尾的两个参数），漏写编不过，写反或者不是 unix 秒时 panic（`dbctx.CheckPartitionRange`）。一次插几行用 `InsertAll`（一次往返）。genddl 只建父表，分区由服务调 `XxxTable.CreatePartitions(ctx, from, to)` 建（`dbctx/partition.go`）。模板是 `appendTemplate`，查询和 Select 链两段（`queriesTemplate` / `selectsTemplate`）和普通表共用。规则见 [docs/design.md](docs/design.md) 4.1。
+- 其他表的主键必须是 `int64` 且 `autoIncrement="true"`：不出现在 INSERT 的字段列表里，靠 `RETURNING id` 回填，也不参与 UPDATE。`primaryKey` 的 `start` / `step` 生成 `START WITH` / `INCREMENT BY`；只影响 identity 首次创建，已存在的 identity 不会被自动修改。
 - SQL 里的表名带 schema（`"public"."user_mail"`，`schema` 属性默认 `public`），和 DDL 建表的位置一致，不依赖连接的 search_path。`TableName()` 仍然是不带 schema 的表名（身份表的 key、日志和错误信息）。
 - 表名只能是小写字母开头的 snake_case：它同时是 SQL 表名、文件名和 Go 名字的一部分。
 - `ptable/` 下的 `<表名>.pdb.go` 全部是生成产物，不要手改；改结构要改 `pdb.xml`、必要时改模板，然后重新生成并提交。`ptable/delete_test.go`、`ptable/select_misuse_test.go` 是手写测试，`ptable/testdata/selectmisuse/` 是后者编译的故意写错的包（在 testdata 里，`./...` 不碰）。
+- 向量列：`type="vector(1024)"`，只写不读（只有 `SetXxx([]float32)`，查询不带它），最近邻查询手写、参数用 `dbctx.NewVector`（例子 `dbpool/testdata/vector/ptable/ext_user_memory.go`）。规则见 [docs/design.md](docs/design.md) 4.2。它的连库测试（`TestVectorColumn`、`TestVectorAgainstDatabase`）要库里装了 pgvector，没装就跳过，`PDBGEN_REQUIRE_DB=1` 也不会失败；改了向量相关的代码要在装了的库上跑。`dbpool/testdata/vector/` 改了模板也要重新生成。
+- `dbpool/testdata/partition/` 是分区表集成测试（`dbpool/partition_test.go`）用的 pdb.xml 和生成代码，schema 是测试自己建、自己删的 `pdbgen_partition_test`。改了模板也要重新生成它（`TestPtableIsUpToDate` 一起检查）：`go run ./gen/bean -schema ./dbpool/testdata/partition/pdb.xml`。
 
 ## 运行时架构
 
@@ -97,15 +100,16 @@ pdb.xml ──readxml──┬─> gen/ddl  连库内省 → CREATE/ALTER DDL（
 - 锁用 `ProcedureOptions.Lock` 指定：`TryAdvisoryLock(key)` / `TryAdvisoryLock2(ns, id)` 拿不到返回 `ErrAdvisoryLockNotAcquired`；`AdvisoryLock(key)` / `AdvisoryLock2(ns, id)` 会阻塞等待（受 `lock_timeout` 限制，等超时同样返回 `ErrAdvisoryLockNotAcquired`）。try 锁失败是正常的"玩家忙"信号，业务直接返回稍后再试，不要在请求内退避重试；框架也不自动重试。key 的语义框架不关心，bigint 形式约定只给 uid 用。
 - 这套锁是用来替代 `SELECT ... FOR UPDATE` 做玩家级串行的（README 有说明：玩家请求用 try 版，GM/RPC 写请求用阻塞版，只读请求走非事务的 `Query`）。
 - 包级函数用默认句柄：`dbpool.Open(ctx, Config)` / `dbpool.Init(ctx, schema)`（= `Open(ctx, SchemaConfig(schema))`）打开，打开后的参数在 `DB` 里只读，默认句柄存在 `active`（atomic）。再连别的库用 `dbpool.New` 开句柄，方法和包级函数同名；每个库的 `pdb.xml` 写不同的 `name`，生成成包里的 `DBName`，`dbctx.SQLTxFromCtx` / `ReaderFromCtx` 按它检查 ctx 里的事务、连接池是不是这个库的（design.md 第 3 节）。已经打开时再开返回 `ErrAlreadyOpen`。`Config` 的零值字段用 pgx 的默认值，只覆盖写了的。`Close` 必须排在服务优雅关闭**之后**，否则会把在途请求打死在半路；之后可以再 `Open`（测试里的 `reopen` 就是这样换配置的）。`DefaultQueryExecMode` 是 `pgx.QueryExecModeExec`（extended protocol、不缓存 prepared statement），配合 pgBouncer 的 transaction pooling。
-- `dbpool.ReadStats()`：Procedure 按结果的计数（`procedureCounters`）和 pgxpool 的统计（design.md 3.3）。
+- `dbpool.ReadStats()`：Procedure 按结果的计数（`procedureCounters`）、Procedure 和等锁的耗时分布（`histogram`）、pgxpool 的统计（design.md 3.3）。
 
 ### SQL 日志（[dbpool/logger.go](dbpool/logger.go)）
 
-`showSQL="true"` 时给连接挂 pgx 的 tracer（`sqlTracer`），每条语句记一条 message 为 `sql` 的日志（成功 Info / 失败 Error，查不到不算失败），一个 Batch 合并成一条 `sql batch`；BEGIN / COMMIT 失败才记，ROLLBACK 不记；`$1` 占位符会被替换成真实字面量（`nil` 是 `NULL`），方便直接粘到 psql。日志等结果读完、`Rows` 关闭才记：执行中的错误要读行时才出现，不要改回在 `Query` 返回时记（`TestShowSQL` 守着）。先用 `Enabled` 看级别会不会输出，不会就不格式化（`TestLogSkipsDisabledLevel` 守着）；日志带调用方的 ctx。日志落点用 `SetLogger` 换，任何时候都能调（`sqlLog` 是 atomic），不设就用调用时的 `slog.Default()`；钩子 panic 的日志也走它。
+`slowSQLMs` 大于 0 时，达到它的语句记 Warn、失败的记 Error，不需要打开 `showSQL`（记不记、什么级别都在 `sqlTracer.level`）。`showSQL="true"` 时给连接挂 pgx 的 tracer（`sqlTracer`），每条语句记一条 message 为 `sql` 的日志（成功 Info / 失败 Error，查不到不算失败），一个 Batch 合并成一条 `sql batch`；BEGIN / COMMIT 慢了或失败才记，ROLLBACK 不记；`$1` 占位符会被替换成真实字面量（`nil` 是 `NULL`），方便直接粘到 psql。日志等结果读完、`Rows` 关闭才记：执行中的错误要读行时才出现，不要改回在 `Query` 返回时记（`TestShowSQL` 守着）。先用 `Enabled` 看级别会不会输出，不会就不格式化（`TestLogSkipsDisabledLevel` 守着）；日志带调用方的 ctx。日志落点用 `SetLogger` 换，任何时候都能调（`sqlLog` 是 atomic），不设就用调用时的 `slog.Default()`；钩子 panic 的日志也走它。
 
 ## 约定
 
-- **atomic 只用在确实有无锁并发访问的地方**（同 goxdb）。现有的三处：`active`（每次 Procedure / Query 都读，只有 Open / Close 写）、`sqlLog`（`SetLogger` 随时写，每条日志都读）、`procedureCounters`（各个请求 goroutine 并发累加）。能由锁或单个 goroutine 保护的字段用普通字段：atomic 访问对 `-race` 不可见。新增 atomic 要在字段注释里写明谁在不持锁的情况下访问它。
+- **atomic 只用在确实有无锁并发访问的地方**（同 goxdb）。现有的三处：`active`（每次 Procedure / Query 都读，只有 Open / Close 写）、`sqlLog`（`SetLogger` 随时写，每条日志都读）、`procedureCounters`（含两个 `histogram`，各个请求 goroutine 并发累加）。能由锁或单个 goroutine 保护的字段用普通字段：atomic 访问对 `-race` 不可见。新增 atomic 要在字段注释里写明谁在不持锁的情况下访问它。
+- **报错、panic、日志、命令行说明用简单的英文**，代码注释和文档用中文。
 - **打开之后的配置只读**：要换配置就 `Close` 再 `Open`，不要去改 `DB` 的字段。
 - 用 Go 1.27 的写法（写 Go 代码前先跑 modern-go-guidelines 的 `list`）。
 

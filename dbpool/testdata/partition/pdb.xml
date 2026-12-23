@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- 分区表的集成测试（dbpool/partition_test.go）用的表。schema 是测试专用的，测试自己建、自己删；
+     改了这里要重新生成：go run ./gen/bean -schema ./dbpool/testdata/partition/pdb.xml -->
+<pdb schema="pdbgen_partition_test">
+    <bean name="ChatMessage">
+        <variable name="uid" type="int64"/>
+        <variable name="npcId" type="int32"/>
+        <variable name="seq" type="int64"/>
+        <variable name="createdAt" type="int64"/> unix 秒，分区列
+        <variable name="content" type="string"/>
+        <variable name="favorEvent" type="bool"/>
+    </bean>
+    <table name="chat_message" bean="ChatMessage">
+        <primaryKey variable="uid,npcId,seq,createdAt"/>
+        <partition variable="createdAt" days="30"/>
+        <index variable="uid,createdAt"/> 含分区列
+        <index variable="npcId"/> 不含分区列：ListByNpcId 要另外给范围
+        <index variable="uid" where="favorEvent=true" method="FavorEventByUid"/>
+    </table>
+</pdb>

@@ -244,7 +244,7 @@ var selectTableGMMail = dbctx.SelectTable[*GMMail]{
 	Table:  "user_gm_mail",
 	DBName: DBName,
 	Head:   selectAllGMMail,
-	PK:     "\"id\"",
+	PK:     []string{"\"id\""},
 	Scan:   scanGMMail,
 }
 
@@ -305,7 +305,7 @@ func (t gMMail) GetAll(ctx context.Context) []*GMMail {
 // Insert 插入一个 NewGMMail() 创建的新对象，主键由数据库生成并回填。
 func (t gMMail) Insert(ctx context.Context, o *GMMail) {
 	if o.loaded {
-		panic("pdbgen: user_gm_mail: Insert 只接受 NewGMMail() 创建、还没插入过的对象")
+		panic("pdbgen: user_gm_mail: Insert only accepts a new object from NewGMMail() that has not been inserted yet")
 	}
 	tx := dbctx.SQLTxFromCtx(ctx, DBName)
 	dbctx.GetOrAddCachedRecord(ctx, o) // 主键还是 0：只登记快照，回滚时恢复成插入前的样子

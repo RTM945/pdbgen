@@ -13,7 +13,6 @@ func misuse(ctx context.Context, uid, big int64) {
 	_ = ptable.UserMailTable.SelectByUid(ctx, uid).WhereConfId(">", 2).OrderById()   // 范围在 conf_id 上却按 id 排
 	_ = ptable.UserMailTable.SelectByUid(ctx, uid).WhereConfId(">", big)             // int64 给 int32 列
 	_ = ptable.UserMailTable.SelectByUid(ctx, uid).OrderByConfId().Limit(3).First()  // Limit 之后没有 First
-	_ = ptable.UserMailTable.SelectByUid(ctx, uid).OrderByConfId().Desc().Desc()     // Desc 两次
 	_ = ptable.UserMailTable.Select(ctx).WhereId(">", 1).List()                      // 没写 OrderBy
 	_ = ptable.UserMailTable.Select(ctx).WhereId(">", 1).AndId("<", 9).AndId("<", 8) // 第三个条件
 	_ = ptable.UserMailTable.Select(ctx).WhereConfId(">", 2)                         // conf_id 前面要先定 uid

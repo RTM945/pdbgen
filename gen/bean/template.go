@@ -65,11 +65,17 @@ func (o *{{ .TypeName }}) {{ .PK.MethodName }}() int64 {
 	return o.{{ .PK.Name }}
 }
 {{ range .UpdateFields }}
+{{- if .Dims }}
+// Set{{ .MethodName }} 的 v 必须是 {{ .Dims }} 维，存的是它的副本。这一列只写不读：没有 getter，查询也不读它，
+// 比较（最近邻）写在手写的 SQL 里，参数用 dbctx.NewVector。
+func (o *{{ $.TypeName }}) Set{{ .MethodName }}(v []float32) {
+{{- else }}
 func (o *{{ $.TypeName }}) {{ .MethodName }}() {{ .GoType }} {
 	return o.{{ .Name }}
 }
 
 func (o *{{ $.TypeName }}) Set{{ .MethodName }}(v {{ .GoType }}) {
+{{- end }}
 	if o.detached {
 		dbctx.PanicDetached(o)
 	}
@@ -78,7 +84,11 @@ func (o *{{ $.TypeName }}) Set{{ .MethodName }}(v {{ .GoType }}) {
 		dbctx.PanicForeign(o)
 	}
 {{- end }}
+{{- if .Dims }}
+	if v := dbctx.ColumnVector("{{ $.TableName }}", {{ .Column | printf "\"%s\"" }}, {{ .Dims }}, v); o.{{ .Name }} != v {
+{{- else }}
 	if o.{{ .Name }} != v {
+{{- end }}
 		o.{{ .Name }} = v
 		o.dirty |= dirty{{ $.TypeName }}{{ .MethodName }}
 	}
@@ -157,15 +167,60 @@ func (o *{{ .TypeName }}) FlushDone() {
 
 func scan{{ .TypeName }}(s dbctx.Scanner) (*{{ .TypeName }}, error) {
 	o := &{{ .TypeName }}{loaded: true}
-	if err := s.Scan({{ range $i, $f := .Fields }}{{ if $i }}, {{ end }}&o.{{ $f.Name }}{{ end }}); err != nil {
+	if err := s.Scan({{ range $i, $f := .ReadFields }}{{ if $i }}, {{ end }}&o.{{ $f.Name }}{{ end }}); err != nil {
 		return nil, err
 	}
 	return o, nil
 }
-{{ range .QueryMethods }}
+{{ template "queries" . }}
+{{- template "selects" . }}
+// DeleteBy{{ .PK.MethodName }} 按主键标记删除，提交前 flush 成 DELETE；找不到返回 false。
+func (t {{ .ReceiverName }}) DeleteBy{{ .PK.MethodName }}(ctx context.Context, {{ .PK.Name }} int64) bool {
+	o := t.GetBy{{ .PK.MethodName }}(ctx, {{ .PK.Name }})
+	if o == nil {
+		return false
+	}
+	o.Delete()
+	return true
+}
+
+const selectAll{{ .TypeName }} = "SELECT " + selectColumns{{ .TypeName }} + " FROM {{ .SQLTable }}"
+
+func (t {{ .ReceiverName }}) GetAll(ctx context.Context) []*{{ .TypeName }} {
+	return dbctx.QueryList(ctx, dbctx.ReaderFromCtx(ctx, DBName), selectAll{{ .TypeName }}, scan{{ .TypeName }})
+}
+
+// Insert 插入一个 New{{ .TypeName }}() 创建的新对象，主键由数据库生成并回填。
+func (t {{ .ReceiverName }}) Insert(ctx context.Context, o *{{ .TypeName }}) {
+	if o.loaded {
+		panic("pdbgen: {{ .TableName }}: Insert only accepts a new object from New{{ .TypeName }}() that has not been inserted yet")
+	}
+{{- range .UpdateFields }}{{ if .Dims }}
+	if o.{{ .Name }} == "" {
+		panic("pdbgen: {{ $.TableName }}: call Set{{ .MethodName }} before Insert; a vector column has no default value")
+	}
+{{- end }}{{ end }}
+	tx := dbctx.SQLTxFromCtx(ctx, DBName)
+	dbctx.GetOrAddCachedRecord(ctx, o) // 主键还是 0：只登记快照，回滚时恢复成插入前的样子
+	const query = "INSERT INTO {{ .SQLTable }} ({{ .InsertColumns }}) VALUES ({{ .InsertValues }}) RETURNING {{ .PK.Column }}"
+	dbctx.InsertReturning(ctx, tx, query, &o.{{ .PK.Name }},
+{{- range .UpdateFields }}
+		o.{{ .Name }},
+{{- end }}
+	)
+	o.loaded, o.dirty = true, 0
+	dbctx.GetOrAddCachedRecord(ctx, o) // 主键回填后进身份表
+}
+`
+
+// queriesTemplate 是主键和索引的等值查询（GetByXxx / ListByXxx），普通表和分区表共用。
+const queriesTemplate = `{{ range .QueryMethods }}
 func (t {{ $.ReceiverName }}) {{ .Func }}(ctx context.Context, q dbctx.Querier{{ if .Params }}, {{ .Params }}{{ end }}) {{ if .IsList }}[]{{ end }}*{{ $.TypeName }} {
 {{- if .Columns }}
 	dbctx.CheckPredicate(ctx, "{{ $.TableName }}", {{ .Columns }})
+{{- end }}
+{{- if .PartitionArgs }}
+	dbctx.CheckPartitionRange("{{ $.TableName }}", {{ .PartitionArgs }})
 {{- end }}
 	const query = "SELECT " + selectColumns{{ $.TypeName }} + " FROM {{ $.SQLTable }} WHERE {{ .Where }}"
 	return dbctx.Query{{ if .IsList }}List{{ else }}One{{ end }}(ctx, q, query, scan{{ $.TypeName }}{{ if .Args }}, {{ .Args }}{{ end }})
@@ -185,37 +240,58 @@ func (t {{ $.ReceiverName }}) Get{{ .Suffix }}(ctx context.Context, {{ .Params }
 	return t.{{ .Func }}(ctx, q, {{ .Args }})
 }
 {{ end }}
-{{- end }}
-{{- if .SelectEntries }}
+{{- end }}`
+
+// selectsTemplate 是 Select 链，普通表和分区表共用。分区表的入口没有给分区列等值时，下一步只有 <分区列>Between。
+const selectsTemplate = `{{- if .SelectEntries }}
 // selectTable{{ .TypeName }} 是 Select 链用的表信息。
 var selectTable{{ .TypeName }} = dbctx.SelectTable[*{{ .TypeName }}]{
 	Table:  "{{ .TableName }}",
 	DBName: DBName,
 	Head:   selectAll{{ .TypeName }},
-	PK:     "{{ .PK.Column }}",
+	PK:     []string{ {{- range $i, $c := .PKColumns }}{{ if $i }}, {{ end }}"{{ $c }}"{{ end -}} },
 	Scan:   scan{{ .TypeName }},
 }
 {{ end }}
 {{- range $e := .SelectEntries }}
 // {{ .Method }} 开始一条{{ if .Doc }} {{ .Doc }} 的{{ end }}查询，用词照 SQL：接着 Where<列>(op, v)、And<列>(op, v)（可选，op 是 >、>=、<、<=）、
 // OrderBy<列>()、Desc()、Limit(n)，最后 List() 或 First() 执行。能接哪些列由索引决定，写错的链编不过。
+{{- if .Between }}
+// 第一步必须是 {{ $.Partition.MethodName }}Between(from, to)：给出分区列的范围，不然要扫每一个分区。
+{{- else if not $.Partition }}
 // 带 Limit / First 时，本事务里这张表不能有还没落库的删除（dbctx.CheckNoPendingDelete）。
+{{- end }}
 func (t {{ $.ReceiverName }}) {{ .Method }}(ctx context.Context{{ .Params }}) {{ .Type }} {
+{{- if .PartitionArgs }}
+	dbctx.CheckPartitionRange("{{ $.TableName }}", {{ .PartitionArgs }})
+{{- end }}
 	return {{ .Type }}{dbctx.NewSelect(ctx, &selectTable{{ $.TypeName }}, "{{ .Where }}", {{ .Columns }}{{ .Args }})}
 }
 
 type {{ .Type }} struct{ s dbctx.Select[*{{ $.TypeName }}] }
-{{ range .Next }}
+{{ if .Between }}
+// {{ $.Partition.MethodName }}Between 加条件 {{ $.PartitionSQL }} BETWEEN from AND to（unix 秒，两头都包含），只扫这段时间所在的分区。
+// 必须给：不给就要扫每一个分区。写反了、不是 unix 秒时 panic。
+func (s {{ .Type }}) {{ $.Partition.MethodName }}Between(from, to int64) {{ .StepType }} {
+	return {{ .StepType }}{s.s.Between("{{ $.Partition.Column }}", from, to)}
+}
+
+type {{ .StepType }} struct{ s dbctx.Select[*{{ $.TypeName }}] }
+{{ end }}
+{{- range .Next }}
+{{- if not .OrderOnly }}
 // Where{{ .Field.MethodName }} 加条件 {{ .SQL }} op v，op 是 >、>=、<、<=。
-func (s {{ $e.Type }}) Where{{ .Field.MethodName }}(op string, v {{ .Field.GoType }}) {{ .WhereType }} {
+func (s {{ $e.StepType }}) Where{{ .Field.MethodName }}(op string, v {{ .Field.GoType }}) {{ .WhereType }} {
 	return {{ .WhereType }}{s.s.Where("{{ .Field.Column }}", {{ .Bit }}, op, v)}
 }
 
+{{ end }}
 // OrderBy{{ .Field.MethodName }} 按 {{ .SQL }} 排序。
-func (s {{ $e.Type }}) OrderBy{{ .Field.MethodName }}() dbctx.Ordered[*{{ $.TypeName }}] {
+func (s {{ $e.StepType }}) OrderBy{{ .Field.MethodName }}() dbctx.Ordered[*{{ $.TypeName }}] {
 	return s.s.OrderBy("{{ .Field.Column }}", {{ .Bit }})
 }
 
+{{- if not .OrderOnly }}
 type {{ .WhereType }} struct{ s dbctx.Select[*{{ $.TypeName }}] }
 
 // And{{ .Field.MethodName }} 在 {{ .SQL }} 上再加一个条件，和 Where{{ .Field.MethodName }} 的不在同一边（一个下界、一个上界）。
@@ -236,36 +312,130 @@ func (s {{ .AndType }}) OrderBy{{ .Field.MethodName }}() dbctx.Ordered[*{{ $.Typ
 }
 {{ end }}
 {{- end }}
-// DeleteBy{{ .PK.MethodName }} 按主键标记删除，提交前 flush 成 DELETE；找不到返回 false。
-func (t {{ .ReceiverName }}) DeleteBy{{ .PK.MethodName }}(ctx context.Context, {{ .PK.Name }} int64) bool {
-	o := t.GetBy{{ .PK.MethodName }}(ctx, {{ .PK.Name }})
-	if o == nil {
-		return false
-	}
-	o.Delete()
-	return true
+{{- end }}`
+
+// appendTemplate 是分区的只追加表：没有身份（Identity 恒为 0，不进身份表）、没有脏位，插入之后不能改、不能删，
+// 所以不生成 Delete / GetById / GetAll。实体照样实现 dbctx.Flusher：查询、回滚时恢复内存都走普通表的路径。
+const appendTemplate = `// Code generated by pdbgen; DO NOT EDIT.
+
+package {{ .Package }}
+
+import (
+	"context"
+	"time"
+
+	"{{ .DBCtx }}"
+)
+
+// {{ .TableAccessor }} 按 {{ .PartitionSQL }}（unix 秒）每 {{ .PartitionDays }} 天一个分区，只追加：插入之后不能改。
+var {{ .TableAccessor }} {{ .ReceiverName }}
+
+type {{ .ReceiverName }} struct{}
+
+type {{ .TypeName }} struct {
+{{- range .Fields }}
+	{{ .Name }} {{ .GoType }}
+{{- end }}
+
+	loaded bool // 对应数据库里的一行（查出来的，或者 Insert 过的）：SetXxx 会 panic
 }
 
+const selectColumns{{ .TypeName }} = "{{ .SelectColumns }}"
+
+func New{{ .TypeName }}() *{{ .TypeName }} {
+	return &{{ .TypeName }}{}
+}
+{{ range .Fields }}
+func (o *{{ $.TypeName }}) {{ .MethodName }}() {{ .GoType }} {
+	return o.{{ .Name }}
+}
+
+func (o *{{ $.TypeName }}) Set{{ .MethodName }}(v {{ .GoType }}) {
+	if o.loaded {
+		dbctx.PanicAppendOnly("{{ $.TableName }}")
+	}
+	o.{{ .Name }} = v
+}
+{{ end }}
+// 以下实现 dbctx.Flusher。没有要落库的修改：Insert 当场执行，之后不能改。
+
+func (o *{{ .TypeName }}) TableName() string { return "{{ .TableName }}" }
+
+func (o *{{ .TypeName }}) Identity() int64 { return 0 }
+
+func (o *{{ .TypeName }}) IsDeleted() bool { return false }
+
+func (o *{{ .TypeName }}) SnapshotState() dbctx.RecordState { return *o }
+
+func (o *{{ .TypeName }}) RestoreState(s dbctx.RecordState) { *o = s.({{ .TypeName }}) }
+
+func (o *{{ .TypeName }}) Detach() {}
+
+func (o *{{ .TypeName }}) DirtyColumns() uint64 { return 0 }
+
+func (o *{{ .TypeName }}) FlushStmt() (string, []any) { return "", nil }
+
+func (o *{{ .TypeName }}) FlushDone() {}
+
+func scan{{ .TypeName }}(s dbctx.Scanner) (*{{ .TypeName }}, error) {
+	o := &{{ .TypeName }}{loaded: true}
+	if err := s.Scan({{ range $i, $f := .Fields }}{{ if $i }}, {{ end }}&o.{{ $f.Name }}{{ end }}); err != nil {
+		return nil, err
+	}
+	return o, nil
+}
+{{ template "queries" . }}
+{{- template "selects" . }}
 const selectAll{{ .TypeName }} = "SELECT " + selectColumns{{ .TypeName }} + " FROM {{ .SQLTable }}"
 
-func (t {{ .ReceiverName }}) GetAll(ctx context.Context) []*{{ .TypeName }} {
-	return dbctx.QueryList(ctx, dbctx.ReaderFromCtx(ctx, DBName), selectAll{{ .TypeName }}, scan{{ .TypeName }})
-}
+const insert{{ .TypeName }} = "INSERT INTO {{ .SQLTable }} ({{ .InsertColumns }}) VALUES ({{ .InsertValues }})"
 
-// Insert 插入一个 New{{ .TypeName }}() 创建的新对象，主键由数据库生成并回填。
+// Insert 插入一个 New{{ .TypeName }}() 创建的新对象，当场执行；一次插几行用 InsertAll。{{ .PartitionSQL }} 那段时间还没有分区时
+// 事务以 SQLSTATE 23514 失败（见 CreatePartitions）。
 func (t {{ .ReceiverName }}) Insert(ctx context.Context, o *{{ .TypeName }}) {
 	if o.loaded {
-		panic("pdbgen: {{ .TableName }}: Insert 只接受 New{{ .TypeName }}() 创建、还没插入过的对象")
+		panic("pdbgen: {{ .TableName }}: Insert only accepts a new object from New{{ .TypeName }}() that has not been inserted yet")
 	}
 	tx := dbctx.SQLTxFromCtx(ctx, DBName)
-	dbctx.GetOrAddCachedRecord(ctx, o) // 主键还是 0：只登记快照，回滚时恢复成插入前的样子
-	const query = "INSERT INTO {{ .SQLTable }} ({{ .InsertColumns }}) VALUES ({{ .InsertValues }}) RETURNING {{ .PK.Column }}"
-	dbctx.InsertReturning(ctx, tx, query, &o.{{ .PK.Name }},
+	dbctx.GetOrAddCachedRecord(ctx, o) // 只登记快照，回滚时恢复成插入前的样子
+	dbctx.InsertRow(ctx, tx, insert{{ .TypeName }},
 {{- range .UpdateFields }}
 		o.{{ .Name }},
 {{- end }}
 	)
-	o.loaded, o.dirty = true, 0
-	dbctx.GetOrAddCachedRecord(ctx, o) // 主键回填后进身份表
+	o.loaded = true
+}
+
+// InsertAll 和逐个 Insert 一样，但只花一次往返。objs 里有插入过的、重复的对象时 panic，一行都不插。
+func (t {{ .ReceiverName }}) InsertAll(ctx context.Context, objs []*{{ .TypeName }}) {
+	tx := dbctx.SQLTxFromCtx(ctx, DBName)
+	rows := make([][]any, len(objs))
+	for i, o := range objs {
+		if o.loaded {
+			panic("pdbgen: {{ .TableName }}: InsertAll only accepts new objects from New{{ .TypeName }}() that have not been inserted yet, each listed once")
+		}
+		dbctx.GetOrAddCachedRecord(ctx, o) // 只登记快照，回滚时恢复成插入前的样子
+		o.loaded = true                    // 先标记：同一个对象出现两次时，第二次走到上面的 panic
+		rows[i] = []any{
+{{- range .UpdateFields }}
+			o.{{ .Name }},
+{{- end }}
+		}
+	}
+	dbctx.InsertRows(ctx, tx, insert{{ .TypeName }}, rows)
+}
+
+// CreatePartitions 建缺的分区，保证 [from, to] 都有，已有的不动，返回新建的分区名。只能在事务里调，不挡这张表的读写，
+// 几个实例可以同时调。服务启动时和之后每天调一次，提前建好往后几个月的（to 传几个月以后）。
+func (t {{ .ReceiverName }}) CreatePartitions(ctx context.Context, from, to time.Time) []string {
+	return dbctx.CreatePartitions(ctx, dbctx.SQLTxFromCtx(ctx, DBName),
+		dbctx.PartitionedTable{
+			Schema: "{{ .SQLSchema }}",
+			Name:   "{{ .TableName }}",
+			Days:   {{ .PartitionDays }},
+{{- if .PartitionStart }}
+			Start:  time.Unix({{ .PartitionUnix }}, 0), // {{ .PartitionStart }}
+{{- end }}
+		}, from, to)
 }
 `

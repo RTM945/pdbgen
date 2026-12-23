@@ -87,7 +87,7 @@ func TestSelectedRecordIsDetached(t *testing.T) {
 	if v == nil || v.TodayCount() != 2 {
 		t.Fatalf("事务外查出来的实体应该可以读，实际 %v", v)
 	}
-	if msg := catchPanic(t, func() { v.SetTodayCount(5) }); !strings.Contains(msg, "已脱离事务") {
+	if msg := catchPanic(t, func() { v.SetTodayCount(5) }); !strings.Contains(msg, "is not in a transaction") {
 		t.Fatalf("改事务外查出来的实体应该 panic，实际: %q", msg)
 	}
 }
@@ -112,7 +112,7 @@ func TestRecordDetachedAfterTransaction(t *testing.T) {
 			}
 			return nil
 		})
-		if msg := catchPanic(t, func() { v.SetTotal(100) }); !strings.Contains(msg, "已脱离事务") {
+		if msg := catchPanic(t, func() { v.SetTotal(100) }); !strings.Contains(msg, "is not in a transaction") {
 			t.Fatalf("fail=%v: 事务结束后改实体应该 panic，实际: %q", fail, msg)
 		}
 	}
@@ -177,7 +177,7 @@ func TestQueryByModifiedColumnPanics(t *testing.T) {
 		msg = catchPanic(t, func() { ptable.UserRedEnvelopeTable.GetByUidActId(ctx, uid, 52) })
 		return errors.New("rollback")
 	})
-	if !strings.Contains(msg, "改了查询条件用到的列") {
+	if !strings.Contains(msg, "has unsaved changes to columns used by this query") {
 		t.Fatalf("按改过的条件列查询应该 panic，实际: %q", msg)
 	}
 }

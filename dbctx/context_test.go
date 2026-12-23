@@ -197,13 +197,13 @@ func TestWrongDB(t *testing.T) {
 	txn.db = "game"
 	inTx := WithTransaction(context.Background(), txn)
 	SQLTxFromCtx(inTx, "game")
-	mustPanic(t, `开在库 "game" 上，要操作的表在库 "log"`, func() { SQLTxFromCtx(inTx, "log") })
+	mustPanic(t, `in ctx is on database "game", but the table is in database "log"`, func() { SQLTxFromCtx(inTx, "log") })
 	ReaderFromCtx(inTx, "game")
-	mustPanic(t, `开在库 "game" 上，要操作的表在库 "log"`, func() { ReaderFromCtx(inTx, "log") })
+	mustPanic(t, `in ctx is on database "game", but the table is in database "log"`, func() { ReaderFromCtx(inTx, "log") })
 
 	inQuery := WithQuerier(context.Background(), "game", nil)
 	ReaderFromCtx(inQuery, "game")
-	mustPanic(t, `开在库 "game" 上，要操作的表在库 "log"`, func() { ReaderFromCtx(inQuery, "log") })
+	mustPanic(t, `in ctx is on database "game", but the table is in database "log"`, func() { ReaderFromCtx(inQuery, "log") })
 }
 
 // TestUpdateStmt 只拼脏列，主键是最后一个参数。

@@ -10,7 +10,7 @@ import (
 var selectTestTable = &SelectTable[*testRecord]{
 	Table: "t",
 	Head:  `SELECT "id" FROM "public"."t"`,
-	PK:    `"id"`,
+	PK:    []string{`"id"`},
 }
 
 const selectTestHead = `SELECT "id" FROM "public"."t"`
@@ -53,7 +53,7 @@ func TestSelectQuery(t *testing.T) {
 					o := s.OrderBy(`"seq"`, 2)
 					dir := ""
 					if desc {
-						o, dir = o.Desc().o, " DESC"
+						o, dir = o.Desc(), " DESC"
 					}
 					want += ` ORDER BY "seq"` + dir + `, "id"` + dir
 					if limit > 0 {
@@ -86,7 +86,7 @@ func TestSelectQueryWithoutEquality(t *testing.T) {
 	}{
 		{sel().OrderBy(`"id"`, 0), 0, selectTestHead + ` ORDER BY "id"`, nil},
 		{sel().Where(`"id"`, 0, ">", int64(5)).OrderBy(`"id"`, 0), 3, selectTestHead + ` WHERE "id" > $1 ORDER BY "id" LIMIT $2`, []any{int64(5), 3}},
-		{sel().OrderBy(`"id"`, 0).Desc().o, 1, selectTestHead + ` ORDER BY "id" DESC LIMIT $1`, []any{1}},
+		{sel().OrderBy(`"id"`, 0).Desc(), 1, selectTestHead + ` ORDER BY "id" DESC LIMIT $1`, []any{1}},
 		{sel().Where(`"uid"`, 1, "<=", int64(9)).OrderBy(`"uid"`, 1), 0, selectTestHead + ` WHERE "uid" <= $1 ORDER BY "uid", "id"`, []any{int64(9)}},
 	}
 	for _, tc := range cases {
@@ -94,6 +94,26 @@ func TestSelectQueryWithoutEquality(t *testing.T) {
 		if got != tc.want || !reflect.DeepEqual(args, tc.args) {
 			t.Errorf("\n got  %s %v\n want %s %v", got, args, tc.want, tc.args)
 		}
+	}
+}
+
+// TestSelectBetween 分区列的范围拼在等值条件后面，后面的参数接着编号；复合主键补上排序列以外的各列；
+// 同一个前缀分出几条查询时参数不共用。
+func TestSelectBetween(t *testing.T) {
+	table := &SelectTable[*testRecord]{Table: "t", Head: selectTestHead, PK: []string{`"uid"`, `"seq"`, `"at"`}}
+	base := NewSelect(context.Background(), table, `"uid" = $1`, 0, int64(7))
+	a, b := base.Between(`"at"`, 100, 200), base.Between(`"at"`, 300, 400)
+	got, args := a.Where(`"seq"`, 0, ">", 5).OrderBy(`"seq"`, 0).Desc().query(3)
+	want := selectTestHead + ` WHERE "uid" = $1 AND "at" BETWEEN $2 AND $3 AND "seq" > $4 ORDER BY "seq" DESC, "uid" DESC, "at" DESC LIMIT $5`
+	if got != want || !reflect.DeepEqual(args, []any{int64(7), int64(100), int64(200), 5, 3}) {
+		t.Errorf("\n got  %s %v\n want %s", got, args, want)
+	}
+	if _, args := b.OrderBy(`"at"`, 0).query(0); !reflect.DeepEqual(args, []any{int64(7), int64(300), int64(400)}) {
+		t.Errorf("两条查询共用了参数: %v", args)
+	}
+	got, _ = NewSelect(context.Background(), table, "", 0).Between(`"at"`, 1, 2).OrderBy(`"at"`, 0).query(0)
+	if want := selectTestHead + ` WHERE "at" BETWEEN $1 AND $2 ORDER BY "at", "uid", "seq"`; got != want {
+		t.Errorf("\n got  %s\n want %s", got, want)
 	}
 }
 
@@ -113,13 +133,13 @@ func TestSelectBranches(t *testing.T) {
 // TestSelectMisuse 编译期查不出来的写错当场 panic：不认识的运算符（包括 =）、同一边给两次、Limit 不大于 0。
 func TestSelectMisuse(t *testing.T) {
 	for _, op := range []string{"=", "<>", "!=", "> ", "gt", ""} {
-		mustPanic(t, "运算符只能是", func() { byUid().Where(`"seq"`, 2, op, 1) })
-		mustPanic(t, "运算符只能是", func() { byUid().Where(`"seq"`, 2, ">", 1).And(op, 2) })
+		mustPanic(t, "must be >, >=, < or <=", func() { byUid().Where(`"seq"`, 2, op, 1) })
+		mustPanic(t, "must be >, >=, < or <=", func() { byUid().Where(`"seq"`, 2, ">", 1).And(op, 2) })
 	}
-	mustPanic(t, "已经有下界", func() { byUid().Where(`"seq"`, 2, ">", 1).And(">=", 2) })
-	mustPanic(t, "已经有上界", func() { byUid().Where(`"seq"`, 2, "<", 1).And("<=", 2) })
-	mustPanic(t, "n 必须大于 0", func() { byUid().OrderBy(`"seq"`, 2).Limit(0) })
-	mustPanic(t, "n 必须大于 0", func() { byUid().OrderBy(`"seq"`, 2).Desc().Limit(-1) })
+	mustPanic(t, "already has a lower bound", func() { byUid().Where(`"seq"`, 2, ">", 1).And(">=", 2) })
+	mustPanic(t, "already has an upper bound", func() { byUid().Where(`"seq"`, 2, "<", 1).And("<=", 2) })
+	mustPanic(t, "n must be greater than 0", func() { byUid().OrderBy(`"seq"`, 2).Limit(0) })
+	mustPanic(t, "n must be greater than 0", func() { byUid().OrderBy(`"seq"`, 2).Desc().Limit(-1) })
 }
 
 // TestCheckNoPendingDelete 同一张表有标记了删除、还没落库的行时 panic，其他情况放行。

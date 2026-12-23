@@ -150,7 +150,7 @@ func TestSelectInTransaction(t *testing.T) {
 				return rollback
 			})
 		})
-		if !strings.Contains(msg, "改了查询条件用到的列") {
+		if !strings.Contains(msg, "has unsaved changes to columns used by this query") {
 			t.Fatalf("改了%s再查应该 panic，实际: %q", change.name, msg)
 		}
 	}
@@ -172,7 +172,7 @@ func TestSelectInTransaction(t *testing.T) {
 				return rollback
 			})
 		})
-		if !strings.Contains(msg, "标记了删除、还没落库") {
+		if !strings.Contains(msg, "has an unsaved delete") {
 			t.Fatalf("有待删除的行时 %s 应该 panic，实际: %q", limited.name, msg)
 		}
 	}
@@ -197,7 +197,7 @@ func TestSelectQueryRowsAreReadOnly(t *testing.T) {
 	}); err != nil || m == nil {
 		t.Fatalf("Query: m=%v err=%v", m, err)
 	}
-	if msg := catchPanic(t, func() { m.SetState(1) }); !strings.Contains(msg, "已脱离事务") {
+	if msg := catchPanic(t, func() { m.SetState(1) }); !strings.Contains(msg, "is not in a transaction") {
 		t.Fatalf("Query 里查出来的行应该只读，实际: %q", msg)
 	}
 }

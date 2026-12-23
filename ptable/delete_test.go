@@ -100,9 +100,9 @@ func TestRedEnvelopeDetachBlocksWrites(t *testing.T) {
 	if v.TodayCount() != 2 {
 		t.Fatalf("脱离事务后仍然可以读，实际 %d", v.TodayCount())
 	}
-	mustPanic(t, "user_red_envelope id=7 已脱离事务", func() { v.SetTodayCount(5) })
-	mustPanic(t, "已脱离事务", func() { v.SetTodayCount(2) }) // 值没变也不行：写的意图本身就是错的
-	mustPanic(t, "已脱离事务", v.Delete)
+	mustPanic(t, "user_red_envelope id=7 is not in a transaction", func() { v.SetTodayCount(5) })
+	mustPanic(t, "is not in a transaction", func() { v.SetTodayCount(2) }) // 值没变也不行：写的意图本身就是错的
+	mustPanic(t, "is not in a transaction", v.Delete)
 }
 
 // TestNewRedEnvelopeDetachIsNoop 还没插入的新对象改了不会丢（Insert 时才写），Detach 不影响它。
@@ -117,7 +117,7 @@ func TestNewRedEnvelopeDetachIsNoop(t *testing.T) {
 
 // TestInsertRejectsLoadedRecord 已经对应数据库里一行的对象不能再 Insert。
 func TestInsertRejectsLoadedRecord(t *testing.T) {
-	mustPanic(t, "Insert 只接受 NewRedEnvelope()", func() {
+	mustPanic(t, "Insert only accepts a new object from NewRedEnvelope()", func() {
 		UserRedEnvelopeTable.Insert(context.Background(), loadedRedEnvelope())
 	})
 }
@@ -133,9 +133,9 @@ func TestMailForeignIsReadOnly(t *testing.T) {
 	if m.State() != 1 {
 		t.Fatal("foreign 的行照样可以读")
 	}
-	mustPanic(t, "由 uid=100 的锁保护", func() { m.SetState(2) })
-	mustPanic(t, "由 uid=100 的锁保护", func() { m.SetState(1) })
-	mustPanic(t, "由 uid=100 的锁保护", m.Delete)
+	mustPanic(t, "is protected by the lock uid=100", func() { m.SetState(2) })
+	mustPanic(t, "is protected by the lock uid=100", func() { m.SetState(1) })
+	mustPanic(t, "is protected by the lock uid=100", m.Delete)
 	if stmt, _ := m.FlushStmt(); stmt != "" {
 		t.Fatalf("没改成功，不应该有语句，实际 %q", stmt)
 	}
