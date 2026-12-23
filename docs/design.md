@@ -40,21 +40,28 @@ pdbgen 是面向游戏服务端的 PostgreSQL 数据访问框架：`pdb.xml` 定
 
 | 场景 | 往返 | 耗时 | 分配 |
 |---|---|---|---|
-| 最小的 Procedure：BEGIN（带 SET LOCAL）、`GetById`、`SetStartAt`、flush 一条 UPDATE、COMMIT（`BenchmarkProcedureGetSet/showSQL=false`） | 4 | 约 0.78ms | 76 次，4.7 KB |
-| 同上，`showSQL` 打开但 handler 只收 Error | 4 | 约 0.83ms | 85 次 |
-| 同上，先拿 uid 的 try 锁（玩家请求的写法） | 5 | 约 0.92ms | 90 次 |
-| 事务的客户端开销，不连库（`BenchmarkTransaction`）：登记 1 / 10 / 100 / 1000 行，全部改过 | — | 0.7 / 3.6 / 33 / 420µs | 15 / 76 / 547 / 5823 次 |
-| 同上，1000 行都没改 | — | 约 320µs | 2058 次，513 KB |
+| 最小的 Procedure：BEGIN（带 SET LOCAL）、`GetById`、`SetStartAt`、flush 一条 UPDATE、COMMIT（`BenchmarkProcedureGetSet/showSQL=false`） | 4 | 约 0.75ms | 75 次，4.7 KB |
+| 同上，`showSQL` 打开但 handler 只收 Error | 4 | 约 0.78ms | 83 次 |
+| 同上，先拿 uid 的 try 锁（玩家请求的写法；加锁和 BEGIN 一起发） | 4 | 约 0.79ms | 88 次 |
+| 持锁的 Procedure 里读 100 / 1000 行（`BenchmarkRows`） | 3 | 约 0.62 / 1.1ms | 394 / 3128 次，61 / 742 KB |
+| 同上，读 100 行再全部改掉 | 4 | 约 2.2ms | 1350 次，148 KB |
+| 同上，同一行 `GetById` 100 次（只有第一次查库） | 3 | 约 0.6ms | 71 次 |
+| 同上，逐条插入 10 行再回滚（每行一次往返） | 12 | 约 2.6ms | 203 次 |
+| 同上，`InsertAll` 10 / 100 / 1000 行再回滚（`BenchmarkRTT`） | 3 | 约 0.84 / 2.3 / 18ms | 230 / 1520 / 14200 次，24 / 236 / 2530 KB |
+| 同上，`ListByIds` 读 5 / 50 行再全部改掉 | 4 | 约 0.96 / 1.9ms | 178 / 900 次 |
+| 事务的客户端开销，不连库（`BenchmarkTransaction`）：登记 1 / 10 / 100 / 1000 行，全部改过 | — | 0.65 / 3.5 / 33 / 390µs | 15 / 76 / 547 / 5823 次 |
+| 同上，1000 行都没改 | — | 约 290µs | 2058 次，513 KB |
 | SQL 日志格式化一条语句（`BenchmarkFormatSQL`，只有这一级别会输出时才做） | — | 约 470ns | 6 次 |
 | 实体改一列、拼 UPDATE、清脏位（`BenchmarkSetAndFlush`） | — | 约 130ns | 4 次 |
-| 写回同样的值（不置脏位） | — | 约 1ns | 0 |
+| 写回同样的值（不置脏位） | — | 约 1.5ns | 0 |
 
-`BenchmarkRequests` 是 16 个 goroutine 不停地发玩家请求（try 锁、读一行、改一行）：1000 个玩家时约 9400～12000 次/秒，P50 1.2～1.5ms、P99 4～5ms；都抢同一个玩家时 96% 立即返回"忙"。这是库和客户端挤在 4 个 CPU 上的数字，不能当成线上的容量。
+`BenchmarkRequests` 是几个 goroutine 不停地发玩家请求（try 锁、读一行、改一行），只数提交成功的：1000 个玩家时 16 个 goroutine 约 12000 次/秒（P50 1.2ms、P99 4.6ms），128 个约 17000 次/秒（P50 6.6ms、P99 15ms）；都抢同一个玩家时 97% 以上立即返回"忙"。这是库和客户端挤在 4 个 CPU 上的数字，不能当成线上的容量。
 
 - 登记、快照、扫描脏记录的开销和行数成正比，每行约 0.3µs、0.5 KB：一次请求碰几十行时不到一次往返的零头。`GetAll` 几万行会有几十 MB 的快照，所以只用在小表上。
 - 有一部分分配是 COMMIT 的上限（第 3 节）：一个带期限的 ctx，以及 pgx 为可取消的 ctx 起的 watcher。配了 `transactionTimeoutMs` 的服务，每条语句本来就带这份开销。直接给底层连接设 deadline 可以省掉它，但 pgxpool 的 `Commit` 在内部就把连接还回池里，事后再清 deadline 会和下一个借到这条连接的请求冲突，所以没有这样做。
 - 级别不输出时 SQL 日志不格式化。
-- 想降低延迟就减少往返：同一个事务里按主键再查走身份表、不发 SELECT（2.1）；所有修改在提交前合并成一个 Batch。
+- `BenchmarkRTT` 在测试程序和 PostgreSQL 之间加上 0.2～5ms 的延迟，跑各种写法：耗时基本等于往返次数乘以延迟。往返 1ms 时，持锁读改一行是 4 次往返、约 6ms；逐条插入 100 行约 150ms，`InsertAll` 约 6ms。
+- 想降低延迟就减少往返：BEGIN 和加锁合并成一次（第 3 节）；同一个事务里按主键再查走身份表、不发 SELECT（2.1）；所有修改在提交前合并成一个 Batch；循环里逐个查、逐条插的换成 `ListByIds`、`batch="true"` 的查询、`InsertAll`（第 4 节）。最少是 4 次：BEGIN 加锁、SELECT、flush、COMMIT。flush 和 COMMIT 不合并：要先核对每条 UPDATE 命中了行、ctx 没有到期，才能提交。
 
 ## 2. 核心不变量
 
@@ -103,19 +110,22 @@ b.SetTotal(42)
 - **再次查到同一行、库里的值和上次读到的不一样时**（READ COMMITTED 下每条语句都读最新提交的值，别的事务可能刚改过；也可能是本事务手写的 SQL 改的）：
   - 对象没改过 → 换成新值，指针不变，返回的行仍然满足查询条件。这一行换了主人时，锁的归属也重新核对（2.8）。
   - 对象改过 → 返回 `dbpool.ErrRowChanged`，整个事务回滚：修改是按旧值算的，写回去会盖掉别人的。
-  - 本事务插入的、标记了删除的行不比较。插入之后又用手写 SQL 改同一行，对象里还是旧值，不要这样写。
+  - 业务在回调里 `recover` 了 `ErrRowChanged` 也不能提交：事务记着它，回调返回后照样回滚。
+  - 本事务插入的行：没改过就换成库里的值，改过的不比较。标记了删除的行不比较。
   - `GetById` 命中身份表时不查库，也就不比较：拿到的是上次读到的值。
   - 正常持锁改的行别人改不了，遇不到；会遇到的是 `lock="none"` 的表和绕过锁的手写 SQL。只有**再查一次**才会发现，没再查时后提交的照样覆盖先提交的（第 5 节）。
 - 不用 REPEATABLE READ 代替它：快照在事务的第一条语句就定了，也就是拿锁那条；等到锁之后读到的是等锁之前的旧值，再写就报串行化失败。
 - 同一个指针重复登记只算一次，不会重复进 flush 列表。
 - `Identity() == 0` 的对象（自增主键还没回填、还没 `Insert`）没有身份，不进身份表；`Insert` 回填主键后会再登记一次。
+- 所以**库里不能有主键是 0 的行**：查到、插入得到这样的行时返回 `dbctx.ErrZeroID`，整个事务回滚。自增从 1 开始往上走，不会产生 0；只有 `COPY`、`OVERRIDING SYSTEM VALUE`、触发器会。负数的主键没有问题。修法：`UPDATE t SET id = DEFAULT WHERE id = 0`，别的表里引用它的列一起改。分区表没有身份，不受影响。
+- **插入后对象里是业务设的值**：`Insert` 只从库里拿回主键，其余的列不读回来。INSERT 总是给出 `pdb.xml` 里的每一列，所以列的 `DEFAULT` 用不上。`pdb.xml` 里的列不要用触发器、Generated Column 改值：对象里看不到改后的值，之后按旧值算出来的修改会盖掉它；Generated Column 直接插不进去。只写别的表（审计）的触发器没有问题。
 - 身份表只在事务内有效；跨事务/跨请求不共享。
 
 这条保证替代了早期的"同一行两个对象就 panic"守卫：现在不是报错，而是把第二次扫描出来的对象解析成第一次的记录。
 
 ### 2.3 落库时机在事务提交前，不在 `SetXxx` 时
 
-`SetXxx` / `Delete()` 只改内存；真正的 UPDATE / DELETE 由 `Procedure` 在业务回调返回后统一 flush。`Insert` 例外：它要拿回自增主键，当场执行。所以：
+`SetXxx` / `Delete()` 只改内存；真正的 UPDATE / DELETE 由 `Procedure` 在业务回调返回后统一 flush。`Insert` / `InsertAll` 例外：要拿回自增主键，当场执行。所以：
 
 - 一次事务里所有修改合并成一个 `pgx.Batch` 发出，一次往返；任何一条失败（包括 UPDATE / DELETE 没命中任何行，`dbpool.ErrRowNotFound`）→ 整体回滚。
 - 事务中途查库看到的是**库里的值**。框架不去兼容"改了再查"，而是把会读错的写法封死（见 2.7）：
@@ -131,7 +141,9 @@ b.SetTotal(42)
 事务边界按 panic 的来源分两类处理（和 goxdb 的 `abort` 相同）：
 
 - **SQL 错误变成返回值**：`Procedure` 回滚（恢复内存、回滚 SQLTx、执行 AfterRollback）后把错误返回给调用方；`Query` 同样返回它。错误写明是哪条语句（`pdbgen: SELECT ... FROM "user_red_envelope" WHERE "id" = $1: ...`），原错误可以用 `errors.Is` / `errors.As` 取出：唯一键冲突是 SQLSTATE 23505 的 `*pgconn.PgError`，预算到期是 `ErrTimeout`（同时是 `context.DeadlineExceeded`），调用方取消是 `context.Canceled`。所以调用方能按错误分类处理（"名字已被占用"、"服务器忙"、客户端已断开），不用 `recover`。
-- **其他 panic 回滚后原样重抛**：业务自己的 panic，以及误用（脱离事务的实体、事务外调用、改了条件列再查，见 2.7）。要接住它必须包住整个 `Procedure` / `WithTx` 调用，放在回调里的 `recover` 接不到。
+- **其他 panic 回滚后原样重抛**：业务自己的 panic，以及误用（脱离事务的实体、事务外调用、改了条件列再查，见 2.7）。要接住它就包住整个 `Procedure` / `WithTx` 调用。
+
+**回调里不要 `recover`**：它会连框架的 abort 一起吞掉。SQL 出错之后事务已经作废，COMMIT 会变成回滚；`ErrRowChanged` 也会回滚（2.2）；但误用的 panic 被吞掉之后事务照常提交，只是那一处修改没有生效。
 
 `fn` 里调用 `runtime.Goexit`（测试里的 `t.Fatal` / `t.FailNow` 就是它）同样回滚，AfterRollback 照常执行。
 
@@ -162,11 +174,13 @@ b.SetTotal(42)
 |---|---|
 | 事务里再开事务（`Procedure` / `WithTx` 嵌套） | 返回 `ErrNestedTransaction`，内层不执行 |
 | 改事务外查出来的实体，或者改已经结束的事务里的实体 | `SetXxx` / `Delete` panic：实体已脱离事务，改了也不会落库 |
+| 按值拷贝实体（`e := *ptable.XxxTable.GetById(ctx, id)`、按值内嵌、`&ptable.Xxx{}`），再改或删除这个副本 | `SetXxx` / `Delete` panic：事务只认原来的指针，改副本不会落库。只读副本没问题；分区表的实体不检查 |
 | 改标记了删除的实体 | `SetXxx` panic：改了也不会落库 |
 | 拿已经结束的事务的 ctx 查询、插入、注册钩子（漏到 goroutine 里，或者钩子里用了外层的 ctx） | panic |
 | 几个 goroutine 同时用一个事务或它的实体 | 框架不检查，`go test -race` 能报 |
 | 改了查询条件列之后再按这些列查同一张表 | panic（见 2.3） |
 | 改过的行再次查到时库里的值变了 | 返回 `ErrRowChanged`，回滚（见 2.2） |
+| 库里有主键是 0 的行 | 查到、插入得到它时返回 `dbctx.ErrZeroID`，回滚（见 2.2） |
 | 删了某张表的行、还没落库，再带 LIMIT 查这张表（Select 链的 `Limit` / `First`） | panic（见 2.3） |
 | Select 链的 `Where<列>` / `And<列>` 用了 `>`、`>=`、`<`、`<=` 以外的运算符（包括 `=`），`Where` 和 `And` 在同一边，`Limit` 的 n 不大于 0 | panic；链的其余写错（列不在索引里、少了 `OrderBy`、`Limit` 后接 `First` 等）编译不过 |
 | 改声明了 `lock` 的表的行，却没有持有保护这一行的锁 | `SetXxx` / `Delete` panic（见 2.8） |
@@ -177,7 +191,8 @@ b.SetTotal(42)
 | 事务外调用 `Insert` / `dbctx.AfterCommit` / `dbctx.AfterRollback` | panic |
 | 既不在事务里也不在 `dbpool.Query` 里调用 `GetByXxx` / `ListByXxx` / `GetAll` | panic |
 | 事务里调用 `dbpool.Query` | 返回 `ErrInTransaction` |
-| `Insert` 一个已经插入过或者查出来的对象 | panic |
+| `Insert` / `InsertAll` 一个已经插入过、查出来的、按值拷贝的对象；`InsertAll` 里有 nil、同一个对象列了两次 | panic，一行都不插 |
+| 事务结束后再用 `dbctx.SQLTxFromCtx` 的结果 | panic |
 | 删了再插同一个唯一键 | 数据库报唯一约束冲突，事务回滚，返回 23505 |
 | 没有 `Open` / `Init`（或者已经 `Close`）就开事务、查询 | 返回 `ErrNotOpen` |
 | 已经打开时再 `Open` / `Init` | 返回 `ErrAlreadyOpen` |
@@ -249,17 +264,21 @@ b.SetTotal(42)
 
 - **时间一律是毫秒**：`pdb.xml` 里的时间属性都以 `Ms` 结尾。
 - **零值用默认值**：`Config`（以及 `pdb.xml`）里没写的连接池参数沿用 pgx 的默认值（连接串里的 `pool_max_conns` 等参数照常生效），只有写了的才覆盖。负数当没写；`MinConns` 大于 `MaxConns` 时 `Open` 报错。以前没写的属性被当成 0 覆盖上去：`poolHealthCheckPeriodMs` 没写时 pgx 的后台 goroutine 会 panic，整个进程崩掉；`poolMaxConnLifetimeMs` 没写时连接永不过期。
-- `statementTimeoutMs` / `idleInTransactionSessionTimeoutMs` / `lockTimeoutMs` 拼进 BEGIN：`BEGIN; SET LOCAL statement_timeout = ...; ...`。不带参数的 Exec 走简单协议，一次往返发完，所以**每个事务都有这三个超时**，加不加锁都一样，也不多花往返。不足 1ms 的超时按 1ms 下发（PostgreSQL 里 0 表示不限）。
+- `statementTimeoutMs` / `idleInTransactionSessionTimeoutMs` / `lockTimeoutMs` 拼进 BEGIN：`BEGIN; SET LOCAL statement_timeout = ...; ...`。不带参数的 Exec 走简单协议，一次往返发完，所以**每个事务都有这三个超时**，加不加锁都一样，也不多花往返。拿咨询锁的语句也拼在同一条消息的最后，这三个超时对它同样生效。不足 1ms 的超时按 1ms 下发（PostgreSQL 里 0 表示不限）。
 - `transactionTimeoutMs` 是客户端预算：一次 `Procedure`（BEGIN 到 COMMIT 前）或一次 `dbpool.Query` 回调的总时长上限。超过时返回 `ErrTimeout`（同时满足 `errors.Is(err, context.DeadlineExceeded)`）；调用方自己的 ctx 到期或被取消时不带 `ErrTimeout`，调用方能分清"服务端慢了"和"客户端走了"。ctx 到期时 pgx 立刻返回、关掉这条连接，并在后台另开一条连接发 CancelRequest，服务端正在跑的语句随之停下（直连实测在 0.1 秒左右）。取消请求**不保证送达**（网络断了、连不上新连接），兜底仍然靠 `statement_timeout`。
 - `serverTransactionTimeoutMs`（`Config.ServerTransactionTimeout`）是服务端的兜底：PG 17+ 的 `transaction_timeout`，和另外三个一起拼进 BEGIN。客户端预算到期后，取消请求没送到时服务端的事务可能还在跑，`statement_timeout` 管不住"每条都不慢、加起来很慢"，也管不住语句之间的空闲；有了它，服务端的事务也有总时长上限。注意：
     - 它超时是**断开整个会话**（FATAL，SQLSTATE 25P04），不是取消语句。经过 pgBouncer 时，pgBouncer 到 PG 的那条连接会被关掉，所以它只做兜底，必须**大于** `transactionTimeoutMs`（否则 `Open` 报错），让调用方先拿到 `ErrTimeout`。
     - 默认 0 不下发：PG 17 之前没有这个参数，下发了每个事务都会因为 42704 失败。
     - 在事务里 `SET LOCAL` 时，从设置的那一刻开始计时，语句之间的空闲也算（PG 18 实测）。比从 BEGIN 开始算晚的只是同一次往返里的时间。
 - `dbpool.Query` 没有事务，`SET LOCAL` 管不到。预算到期时同样靠 CancelRequest 停下服务端的语句；要兜底，用角色级设置 `ALTER ROLE app SET statement_timeout = '5s'`（经过 pgBouncer 事务池也生效；放在连接参数里会被 pgBouncer 拒绝）。PG 17+ 也可以在角色上设 `transaction_timeout`，它同样管自动提交的单条语句；事务里的 `SET LOCAL` 会覆盖它。
+- **不写 `transactionTimeoutMs` 时，等池里的连接没有上限**：连接被占满时请求一直排队，直到调用方自己的 ctx 到期。线上要写。
 - **预算是协作式的**：框架不会打断 `fn`。`fn` 返回后、flush 后各看一次 ctx，到期或者取消了就回滚，不发 COMMIT；`dbpool.Query` 的回调返回后同样看一次。`fn` 自己返回了错误时，返回的是它的错误。
-- **COMMIT 报错时分两种**。确定没有提交，按回滚处理（恢复内存、执行 AfterRollback、返回原错误）：事务之前已经出错，COMMIT 被当成 ROLLBACK；PostgreSQL 在 COMMIT 时报 `ERROR`（延迟约束 23503 / 23505、延迟触发器、串行化失败 40001）；连接早就断了，COMMIT 没有发出去。其余都是 `ErrCommitUnknown`，包括 `FATAL`，以及 pgBouncer 自己报的错（它不带 PostgreSQL 的 `V` 字段，说明不了事务的结果）。
+- **COMMIT 报错时分两种**。确定没有提交，按回滚处理（恢复内存、执行 AfterRollback、返回原错误）：事务之前已经出错，COMMIT 被当成 ROLLBACK；PostgreSQL 在 COMMIT 时报 `ERROR`（延迟约束 23503 / 23505、延迟触发器、串行化失败 40001）；连接早就断了，COMMIT 没有发出去。其余都是 `ErrCommitUnknown`，包括 `FATAL`，SQLSTATE `08007`、`40003`（这两个的意思就是"结果未知"），以及 pgBouncer 自己报的错（它不带 PostgreSQL 的 `V` 字段，说明不了事务的结果）。
 - `COMMIT` 一旦发出，就不受预算和调用方取消的影响：要等到结果，避免"客户端不知道提交成功没有"导致重试重复发放。但最多等 `commitTimeoutMs`（`Config.CommitTimeout`，默认 30s）：网络半断时 pgx 会一直等到 TCP 超时（Linux 默认十几分钟），请求和连接都挂在那里。等不到结果（超时或连接断开）返回 `ErrCommitUnknown`：可能提交了也可能没有，内存对象不回滚，两种钩子都不执行。ROLLBACK 同样最多等这么久，等不到就关掉连接，由服务端回滚。
 - 咨询锁是**替代 `SELECT ... FOR UPDATE` 的行级串行手段**，在事务开头获取（见 3.1）。玩家请求用 try 版，GM/RPC 写请求用阻塞版（README）。单 bigint 和双 int32 是两个互不重叠的 key 空间。
+
+- **拿锁和 BEGIN 是一次往返**（`DB.begin`）：try 锁写成 `SELECT 1 WHERE pg_try_advisory_xact_lock(...)`，拿到了是一行、没拿到是零行，从语句的结果就能知道，不用再问一次；没有确认拿到锁一定不进回调。没拿到、等超时时先 ROLLBACK，连接留在池里。业务的查询不能也拼进来：和拿锁写在同一条语句（CTE）里时，快照在等锁之前就定了，读到的是前一个持有者提交之前的旧值，写回去就丢更新。
+- 事务由框架自己的 `sqlTx` 管，不用 `pgx.Tx`（它的 `BeginTx` 不返回语句的结果）。事务结束时没能正常 COMMIT / ROLLBACK 的连接（断了、还有没读完的结果）当场断开，不还给池。`dbctx.SQLTxFromCtx` 的结果留到事务结束后再用会 panic。
 
 **已知限制**：框架一次只挂一把锁，多把锁的获取顺序由业务自己保证；行的 UPDATE 顺序 = 对象注册顺序（首次查询顺序），一次事务锁多把锁时这个顺序会参与死锁判定。当前"一次事务一个 uid 一把锁"的模型下不存在这个问题。
 
@@ -312,12 +331,13 @@ Procedure(ctx, ProcedureOptions{Lock: AdvisoryLock2(ns, id)}, fn)      // 双 in
 
 - `Procedures`：每次 Procedure 按结果记一项：`Committed`、`Busy`（锁没拿到）、`TimedOut`（超过预算）、`Failed`（其他原因没有提交，包括 BEGIN 失败和 `runtime.Goexit`）、`Panicked`、`Unknown`（提交结果不确定）。被拒绝的调用（嵌套、没有打开）不计。
 - `ProcedureTime`：每次 Procedure 的耗时分布，从等池里的连接开始，到 COMMIT / ROLLBACK 有了结果，不含钩子。不管什么结果都记一次，`Count` 等于 `Procedures` 各项之和。
-- `LockTime`：拿咨询锁那条语句的耗时分布（一次往返加上等锁），拿到、没拿到都记；不加锁的 Procedure 不记。
+- `LockTime`：加锁的 Procedure 发出 BEGIN 和拿锁的语句、等到结果的耗时分布（一次往返加上等锁），拿到、没拿到都记；不加锁的 Procedure 不记。
+- `DBCalls`：所有 Procedure 和数据库**逻辑交互**的次数，发一次、等一次结果算一次：一条语句是一次，一个 Batch 不管几条也是一次，BEGIN（带着加锁）、COMMIT、ROLLBACK 各一次。直连时等于网络往返次数（`TestRoundTrips` 在网络上数过），有两样不算在内：连接空闲超过 1 秒时 pgxpool 借出前的一次 ping，大结果、大 Batch 分成的多个包。`Statements` 是其中业务的 SQL 条数，不含事务控制和加锁。
 - `HookTime`：一次 Procedure 执行全部钩子的耗时分布，没注册钩子的不记；`HookPanics` 是 panic 的钩子个数，详情在日志里。
 - 分布都是 `Histogram{Count, Sum, Buckets}`，形状和 Prometheus 的 histogram 一样：桶是累计的，上界固定，从 1ms 到 10s。
 - `Pool`：pgxpool 的统计（连接数、借连接的次数和等待时间、等不到连接的次数等）。
 - 比率自己算：锁冲突率是 `Busy` 除以 `LockTime.Count`。`Unknown` 不为 0 就应该告警，按业务核对。
-- 怎么看：`ProcedureTime` 变慢时，`LockTime` 跟着变慢是在等锁，`Pool` 的等待时间变长是连接不够，都没有就是 SQL 或业务代码慢，看慢 SQL 日志（3.4）。
+- 怎么看：`ProcedureTime` 变慢时，`LockTime` 跟着变慢是在等锁，`Pool` 的等待时间变长是连接不够，都没有就是 SQL 或业务代码慢，看慢 SQL 日志（3.4）。`DBCalls` 除以 `ProcedureTime.Count` 是每次事务的平均往返，明显大于 4 就是在循环里逐条查、逐条插；是哪个请求，看 `slow procedure` 日志。
 - 开销：每次 Procedure 做几次原子加法，不分配内存（`procedureCounters` 是 atomic：各个请求 goroutine 不加锁地累加）。
 
 ### 3.4 SQL 日志
@@ -331,6 +351,8 @@ Procedure(ctx, ProcedureOptions{Lock: AdvisoryLock2(ns, id)}, fn)      // 双 in
 
 线上建议只配 `slowSQLMs`。慢是指 `cost` 达到这个值，阻塞版咨询锁等锁的时间也算。
 
+配了 `slowSQLMs` 时，总耗时达到它的 `Procedure` 记一条 Warn `slow procedure`，`dbpool.Query` 记 `slow query callback`，带着 `cost`、`calls`（逻辑交互次数）、`statements`（SQL 条数）。每条语句都不慢、只是次数太多的请求，语句日志里看不到，靠这一条发现；日志带着调用方的 ctx，handler 能取出是哪个请求。
+
 **参数只在 `showSQL` 打开时写进日志**：参数里有玩家的数据（token、聊天内容）。只配 `slowSQLMs` 时，慢的、失败的语句记 SQL 模板，`$1` 原样保留。注意失败日志的 `err` 是 PostgreSQL 的原文，个别错误会带上出错的值（比如 `invalid input syntax for type bigint: "..."`）；`Detail` 里的键值不在其中。手写 SQL 直接拼进去的字面量也照样会记。
 
 单条语句最多记 8 KB，一个 Batch 最多记 50 条，超出的只写长度和条数。
@@ -338,7 +360,7 @@ Procedure(ctx, ProcedureOptions{Lock: AdvisoryLock2(ns, id)}, fn)      // 双 in
 `showSQL="true"`（`Config.ShowSQL`）时给连接挂 pgx 的 tracer（`sqlTracer`），每条语句记一条 `sql` 日志，一个 Batch 合并成一条 `sql batch`，参数换成字面量，可以直接粘去 psql 跑。落点用 `dbpool.SetLogger` 换，任何时候都可以调用（`sqlLog` 是 atomic：随时可能被写，每条日志都不加锁地读）；不设就用调用时的 `slog.Default()`。
 
 - 结果读完、`Rows` 关闭时才记：执行中的错误（`statement_timeout`、除零……）要读行时才出现，`Query` 返回时还看不到。所以 `cost` 包含调用方逐行 `Scan` 的时间，不包含等池里连接的时间。
-- BEGIN、COMMIT 慢了或失败才记（每个事务都有，正常的不记）；ROLLBACK 不记，它只在连接已经断了时失败。
+- BEGIN、COMMIT 慢了或失败才记（每个事务都有，正常的不记）；带着加锁的 BEGIN 照常记，看得到拿的是哪把锁；ROLLBACK 不记，它只在连接已经断了时失败。
 - 手写 SQL 自己发的 Batch 也记。flush 的 UPDATE 没命中行（`ErrRowNotFound`）对 pgx 来说是成功的，日志里是 INFO，错误由 `Procedure` 返回。
 - 日志是在 tracer 里记的：按调用栈找业务代码位置的 handler，除了 pdbgen 还要跳过 `github.com/jackc/pgx` 的帧。
 - 先看这个级别会不会输出，不会就不格式化：格式化一条语句约 750ns、6 次分配。以前 showSQL 打开、handler 只收 Error 时，一次最小的 Procedure 从 61 次分配变成 82 次。
@@ -351,17 +373,30 @@ Procedure(ctx, ProcedureOptions{Lock: AdvisoryLock2(ns, id)}, fn)      // 双 in
 |---|---|
 | `NewXxx()` | 新对象，还没有身份；`SetXxx` 之后 `Insert` |
 | `GetById` | 主键查询；在事务里先查身份表，命中不发 SQL |
+| `ListByIds(ctx, ids)` | 按一组主键查，一次往返，按主键从小到大返回；重复的只算一个，没有的、本事务里删除了的不在结果里。和 `GetById` 一样先查身份表，只查本事务还没读过的 |
 | `DeleteById` | 先 `GetById`（缓存优先），找不到返回 false；找到后标记删除 |
 | `GetByYyy` | **unique 索引**查询（`index unique="true"`） |
 | `ListByYyy` | **非 unique 索引**查询，返回 `[]*Xxx` |
+| `ListByYyys(ctx, …, 一组值)` | 索引写了 `batch="true"` 时另外生成，最后一列给一组值（`= ANY`），一次往返：`uid,confId` 是 `ListByUidConfIds(ctx, uid, confIds)`。空切片不访问数据库；顺序不定；其他规则和 `ListByYyy` 相同（每次都查库，2.2、2.3 的检查照做） |
 | `List<Method>`，unique 时 `Get<Method>` | **部分索引**查询（`index where="..." method="..."`），参数是 `variable` 里的列，条件常量写死在 SQL 里 |
 | `Select` / `SelectBy<等值列>` | 范围、排序、LIMIT 查询的入口（Select 链），按主键和普通索引的前缀生成，见下文 |
 | `GetAll` | 全表，返回 `[]*Xxx`。不分页：事务里的 `GetAll` 会把每一行都登记进身份表、拍一份快照，只用在小表上（配置、全服邮件），大表用索引查询 |
 | `SetXxx` / `Xxx()` | 写入（值没变不置脏位；实体脱离事务时 panic）/ 读取 |
 | `Delete()` / `IsDeleted()` | 标记删除 / 查询删除状态 |
 | `Insert()` | `INSERT ... RETURNING <pk>`（经 `dbctx.InsertReturning`，出错时见 2.4），只接受还没插入过的新对象 |
+| `InsertAll(ctx, objs)` | 和按顺序逐个 `Insert` 一样，主键都回填、之后能改能删，但所有行合成一个 Batch，只花一次往返。先检查完全部对象再发 SQL；有一行失败整个事务回滚，错误里写着是第几行（`row 3 of 4`），所有对象恢复成插入前的样子。空切片不访问数据库 |
 | `TableName()` / `Identity()` / `FlushStmt()` / `FlushDone()` / `DirtyColumns()` / `SnapshotState()` / `RestoreState()` / `Detach()` | 实现 `dbctx.Flusher`，供运行时使用 |
 | `LockKey()` / `MarkForeign()` | 只有写了 `lock` 的表才有，实现 `dbctx.Owned`（2.8）；`SetXxx` / `Delete` 先检查 `foreign` |
+
+**循环里不要逐个查、逐条插**：每一次都是一次往返，50 次就是 50 次网络延迟。先收集好要查的值，一次查出来放进 map；先建好全部对象，一次 `InsertAll`：
+
+```go
+mails := ptable.UserMailTable.ListByUidConfIds(ctx, uid, confIDs) // 不要 for _, id := range confIDs { ListByUidConfId(ctx, uid, id) }
+```
+
+只在一个模块自己的循环里这样改。不同模块照旧各查各的：按主键重复查同一行不发 SQL，框架不提供跨模块的批量查询或预加载。
+
+`batch` 只在确实有这种循环的索引上写，不默认给每个索引生成；部分索引和分区表不支持。切片没有长度上限，它是一个数组参数。`InsertAll` 也不分批：1000 行一个 Batch 约 18ms，再多就由业务自己分成几个事务，不然锁和连接占得太久。
 
 Select 链：索引前面几列等值，下一列加范围条件、排序、LIMIT。用词照 SQL，写错的链编译不过：
 
@@ -386,7 +421,7 @@ ptable.UserTable.Select(ctx).WhereId(">", lastID).OrderById().Limit(1000).List()
 
 删除是延迟的：`Delete()` / `DeleteById` 只标记，提交前由 flush 统一发 `DELETE`；同一个事务内 `GetById` / 唯一索引 / 列表查询都会过滤掉已删除的记录；事务回滚时对象恢复成未删除状态。
 
-genbeans 给每张表生成 `<genOutput>/<表名>.pdb.go`。`genOutput` 相对 pdb.xml 所在的目录（默认 `./ptable`），在哪个目录下运行生成器都一样。内容没变的文件不重写；要写的文件名被手写文件（第一行不是生成标记）占着时报错，一个文件都不写；输出目录里不再需要的生成文件（第一行是生成标记的 `.go` 文件）会被删掉，手写的文件不碰——所以从 pdb.xml 里删掉一张表，或者从以前的 `<表名>.go` 换成 `<表名>.pdb.go`，重新生成一次就干净了。生成的 SQL 里表名带 schema（`"public"."user_mail"`），和 genddl 建表的位置一致，不依赖连接的 search_path；`schema` 属性默认 `public`。
+genbeans 给每张表生成 `<genOutput>/<表名>.pdb.go`。`genOutput` 相对 pdb.xml 所在的目录（默认 `./ptable`），在哪个目录下运行生成器都一样。内容没变的文件不重写；要写的文件名被手写文件（第一行不是生成标记）占着时报错，一个文件都不写；输出目录里不再需要的生成文件（第一行是生成标记的 `.go` 文件）会被删掉，手写的文件不碰——所以从 pdb.xml 里删掉一张表，重新生成一次就干净了。生成的 SQL 里表名带 schema（`"public"."user_mail"`），和 genddl 建表的位置一致，不依赖连接的 search_path；`schema` 属性默认 `public`。
 
 `pdb.xml` 由 `readxml.LoadSchema` 读，生成器和 `dbpool.Init` 用的是同一份结果。不认识的元素和属性、写不对的值（整数、布尔值）、缺少的必填属性、重复的 `<primaryKey>` 都报错，带 `文件:行号`，一次全部报出来。以前这些都被 `encoding/xml` 悄悄忽略：`uniqe="true"` 会生成非唯一的 `ListByXxx`、DDL 建成普通索引，唯一约束就这么没了。元素后面的文字（`<variable .../> 自增`）是注释，不检查。
 
@@ -394,30 +429,37 @@ genbeans 给每张表生成 `<genOutput>/<表名>.pdb.go`。`genOutput` 相对 p
 
 - 主键必须是 `int64` 且 `autoIncrement="true"`（身份表、`Insert` 回填、`GetById` 缓存都按它实现）；分区的只追加表例外，见 4.1；
 - 除主键外至少一列，最多 64 列（`dirty` 是 `uint64` 位掩码）；
-- 列名是小写字母开头的 Go 标识符，不能是 Go 关键字（`type` 换成 `typ` / `kind`），不能和生成代码的内部名字冲突（`loaded`、`deleted`、`detached`、`dirty`、`t`、`o`、`q`、`ctx`、`query`，以及 `tableName`、`delete` 这类和实体方法同名的列）；
+- 列名是小写字母开头的 Go 标识符，不能是 Go 关键字（`type` 换成 `typ` / `kind`），不能和生成代码的内部名字冲突（`self`、`loaded`、`deleted`、`detached`、`dirty`、`t`、`o`、`q`、`ctx`、`query`、`dbctx`，以及 `tableName`、`delete` 这类和实体方法同名的列）；
 - 类型只能是 `int64` / `int32` / `int16` / `int8` / `string` / `bool` / `float32` / `float64`；
+- bean 名首字母小写之后不能是 Go 关键字、内置名字或者生成代码导入的包（`Type`、`String`、`Error`、`Context`）；
 - `lock` 必须是 bean 里的 int64 变量（2.8）；列名也不能是 `foreign`、`lockKey`、`markForeign`（和归属检查的字段、方法冲突）；
 - 同一组列只能有一个索引，也不能和主键相同；一个 bean 只能映射一张表。
 - 表名只能是小写字母开头的 snake_case（它同时是 SQL 表名、文件名和 Go 名字的一部分）。生成的文件叫 `<表名>.pdb.go`，所以表名以 `_test` 结尾没有问题，不会被当成测试文件。以 `_linux`、`_amd64` 这类平台名结尾的，Go 只在那个平台上编译，生成器不检查，不要这样起名。
-- 不同的表不能生成同一个包级名字（`user_mail` 和 `user__mail` 都生成 `UserMailTable`；bean `Mail` 的 `boxIdx` 和 bean `MailBox` 的 `idx` 都生成 `dirtyMailBoxIdx`）：生成器不检查，编译时报重复声明。
-- 部分索引：`where` 是逗号分隔的 `变量=常量`（之间是 AND），只支持 bool 列（`true` / `false`）和整数列（按类型校验范围），不能用主键，同一列不能出现两次；必须写 `method`（大写字母开头的 Go 标识符），普通索引不能写 `method`；不写 `variable` 时索引建在主键上、查询没有参数，这时不能 unique；列加条件相同的部分索引不能重复，生成的方法名不能和别的查询重复。
+- 生成的代码里不能有重复声明：同一个实体的方法（列 `state` 的 `SetState` 和列 `setState` 的 getter），查询方法（部分索引 `method="All"` 和 `GetAll`），不同表的包级名字（`user_mail` 和 `user__mail` 都生成 `UserMailTable`；bean `Mail` 的 `boxIdx` 和 bean `MailBox` 的 `idx` 都生成 `dirtyMailBoxIdx`）。全部表生成完、写文件之前检查，报出表、列或索引、行号和重复的名字，一个文件都不写。只看生成的代码，和手写的 `ext_*.go` 重名仍然由编译器报。
+- 部分索引：`where` 是逗号分隔的 `变量=常量`（之间是 AND），只支持 bool 列（`true` / `false`）和整数列（按类型校验范围），不能用主键，同一列不能出现两次；必须写 `method`（大写字母开头的 Go 标识符），普通索引不能写 `method`；不写 `variable` 时索引建在主键上、查询没有参数，这时不能 unique；列加条件相同的部分索引不能重复。
 
-genddl 的输出包在 `BEGIN; ... COMMIT;` 里（PostgreSQL 的 DDL 是事务性的），执行到一半失败不会留下半套结构。表名、列名、主键名、索引名都不能超过 63 字节：PostgreSQL 会把更长的名字截断，genddl 按全名就再也找不到它，每次都重新生成 `CREATE INDEX`、永远不检查定义；主键名超长时每次都报名字对不上。拼出来的名字太长时用 `<index name="...">` / `<primaryKey name="...">` 起一个短的。表、主键、索引在一个 schema 里共用名字，重名也报错。
+genddl 的输出包在 `BEGIN; ... COMMIT;` 里（PostgreSQL 的 DDL 是事务性的），执行到一半失败不会留下半套结构。表名、列名、主键名、索引名都不能超过 63 字节：PostgreSQL 会把更长的名字截断，genddl 按全名就再也找不到它；主键名超长时每次都报名字对不上。拼出来的名字太长时用 `<index name="...">` / `<primaryKey name="...">` 起一个短的。表、主键、索引在一个 schema 里共用名字，重名也报错。
 
 **对照已有的库时**，genddl 能自动确定的才生成，其余报错，由人处理：
 
 - 索引要和 `CREATE INDEX` 建出来的一模一样：btree、列和顺序、唯一、条件。`hash`、`DESC`、`INCLUDE`、表达式、别的运算符类或排序规则都算对不上；`WITH (fillfactor=...)` 不管。INVALID 的索引（`CONCURRENTLY` 建到一半失败）也报错，要删掉重建。pdb.xml 里没写的索引不管。
-- 别的表上已经有同名的索引时报错：索引名在 schema 里共用，`CREATE INDEX IF NOT EXISTS` 会什么都不做。
+- 要新建的表、主键、索引的名字在 schema 里已经被占用时报错，写明被什么占着：表、索引、序列、视图共用一套名字。
+- 生成的 `CREATE TABLE` / `CREATE INDEX` 不带 `IF NOT EXISTS`：生成之后库又变了、名字被占了，执行时失败、整个事务回滚，不会跳过一个唯一索引还显示成功。所以同一份 DDL 只能执行一次，要重来就重新生成。
+- 列的类型不符、库里可空、索引或主键的定义不同，都报错，由人改好再跑。库里多出来的列和索引不动，也不会生成 `DROP`。
+- 库里有 `pdb.xml` 没有的列、又要加列时，在加列的语句前面写一段 `WARNING`：genddl 分不清改名和"删一列加一列"。是改名就换成 `RENAME COLUMN`，否则新列全是默认值，数据留在旧列里。
 - 已有的主键列还不是 identity 时补上 `ADD GENERATED`，表里有行就把序列接到最大的主键后面。主键列带 `DEFAULT`（serial）、可空，或者表里根本没有主键列时报错。主键值重复要到执行时才报，整个事务回滚，数据不变。
 
 **在线上执行**：genddl 只打印 SQL，检查过再执行。
+
+- 用 `psql -v ON_ERROR_STOP=1 -f ddl.sql`：不加时中途出错会回滚，但 psql 的退出码仍然是 0，部署脚本会当成成功。
+- 和服务的先后：加表、加列、加普通索引先执行 DDL 再更新服务（旧代码的 INSERT 不带新列，用的是默认值）；加唯一索引前先查有没有重复的行；删列先更新服务，再人工 `DROP COLUMN`。改名、改类型没有两边都能跑的中间状态，要停服，或者加新列、搬数据、再删旧列。
 
 - 执行前先 `SET lock_timeout = '3s';`：`ALTER TABLE` 要 `ACCESS EXCLUSIVE` 锁，等锁期间会把后来的读写都堵住；等不到就失败，换个时间重来。
 - 加列是常量默认值，不重写表，很快。加主键、加索引要扫全表，期间挡住写入；所有语句在一个事务里，锁拿到 COMMIT 才放。
 - 大表加索引不要用输出里的那条（上面有一行注释提醒）：把它改成 `CREATE INDEX CONCURRENTLY` 单独执行（不能放在事务里），做完再跑一次 genddl 核对。它失败会留下 INVALID 的索引，genddl 会报出来。
 - 空库初始化没有这些问题，整份直接执行。
 
-部分索引的条件常量直接写进查询 SQL，不用 `$n` 参数：PostgreSQL 只在查询条件能推出索引条件时才用部分索引，参数化的 `worker_enabled = $1` 在通用计划里推不出来。bool 条件写成 `"col"` / `NOT "col"`，和库里存的形式一致。条件列和 `variable` 一样进 `CheckPredicate`。genddl 生成 `CREATE [UNIQUE] INDEX IF NOT EXISTS "idx_<表>_where_<method 的 snake_case>" ... WHERE ...`；已存在的索引用 `pg_get_expr(indpred)` 读出条件，去掉括号、引号和整数类型转换后比较，对不上报错，不重建。
+部分索引的条件常量直接写进查询 SQL，不用 `$n` 参数：PostgreSQL 只在查询条件能推出索引条件时才用部分索引，参数化的 `worker_enabled = $1` 在通用计划里推不出来。bool 条件写成 `"col"` / `NOT "col"`，和库里存的形式一致。条件列和 `variable` 一样进 `CheckPredicate`。genddl 生成 `CREATE [UNIQUE] INDEX "idx_<表>_where_<method 的 snake_case>" ... WHERE ...`；已存在的索引用 `pg_get_expr(indpred)` 读出条件，和 PostgreSQL 反解这个条件的固定写法逐字比较，对不上报错，不重建。手工建的、意思一样但写法不同的条件（顺序不同、`= true`）也算对不上。
 
 ### 4.1 按时间分区的只追加表
 
@@ -486,6 +528,31 @@ ptable.ChatMessageTable.SelectByUidNpcId(ctx, uid, npcId).CreatedAtBetween(from,
 - **Procedure 与 Transaction 的职责划分与命名**：[design-procedure-transaction.md](design-procedure-transaction.md)（提案，Phase 1-5 已实施）。实施时并入本文正文，并在变更记录里留痕。
 
 ## 7. 变更记录
+
+### 2026-12-23 减少往返：BEGIN 和加锁合并、普通表的 InsertAll、按一组值查询、交互次数统计
+
+过程、数据和没有采用的方案见 [tasks/2026-12-23-round-trips.md](tasks/2026-12-23-round-trips.md)。
+
+- **运行时**：
+  - 拿咨询锁的语句和 BEGIN 一次发出（第 3 节），加锁的 Procedure 少一次往返；`LockTime` 因此包含 BEGIN。
+  - `Stats` 新增 `DBCalls`、`Statements`（3.3）；配了 `slowSQLMs` 时，慢的 `Procedure` / `Query` 记一条日志，带交互次数（3.4）。
+  - 事务结束后再用 `dbctx.SQLTxFromCtx` 的结果会 panic；以前返回 `pgx.ErrTxClosed`。
+- **生成代码**：普通表新增 `InsertAll`、`ListByIds`；`<index>` 新增属性 `batch="true"`（第 4 节）。`Insert` 按值拷贝出来的对象会 panic。
+- **升级**：重新生成代码。
+
+
+### 2026-12-23 第二轮审查：主键 0、缺失的唯一索引、被吞掉的冲突、值拷贝、重复声明
+
+过程和证据见 [tasks/2026-12-23-second-review.md](tasks/2026-12-23-second-review.md)。不兼容旧的生成代码，升级后必须重新生成。
+
+- **运行时**：
+  - 查到、插入得到主键是 0 的行时返回 `dbctx.ErrZeroID`；以前这样的行绕过身份表和锁的核对，不持锁也能改。
+  - 业务 `recover` 了 `ErrRowChanged` 时事务仍然回滚；以前照常提交，盖掉别人的修改。
+  - 本事务插入的行再次查到时换成库里的值；以前一直是插入时的值。
+  - COMMIT 报 `08007`、`40003` 时返回 `ErrCommitUnknown`；以前当成确定没有提交。
+- **生成代码**：实体多一个指向自己的指针，改按值拷贝出来的副本会 panic；以前改了不落库，也没有提示。
+- **genbean**：写文件之前检查重复声明；bean 名不能变成 Go 关键字、内置名字、导入的包名。
+- **genddl**：要新建的名字被占用时报错；`CREATE TABLE` / `CREATE INDEX` 去掉 `IF NOT EXISTS`；部分索引的条件逐字比较（以前 `NOT (a AND b)` 会被当成 `NOT a AND b`）；加列时提醒可能是改名。
 
 ### 2026-12-23 示例挪进 internal/example
 

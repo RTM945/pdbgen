@@ -34,7 +34,7 @@ func vectorColumn(typ string) string { return "\n" + `<variable name="embedding"
 // TestVectorColumn 向量列随建表一起建，没有 DEFAULT；给已有的表加、改维数都报错。
 func TestVectorColumn(t *testing.T) {
 	plain, v3 := vectorSchema(t, "public", ""), vectorSchema(t, "public", vectorColumn("vector(3)"))
-	ddl, err := generateFrom(v3, nil)
+	ddl, err := generateFrom(v3, &Database{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -48,7 +48,7 @@ func TestVectorColumn(t *testing.T) {
 		{v3, plain, "pdb.xml:5: table memory column embedding: cannot add a vector(3) column to an existing table"},
 		{vectorSchema(t, "public", vectorColumn("vector(4)")), v3, "type mismatch: db=vector(3) xml=vector(4)"},
 	} {
-		tables, err := tablesFromSchema(tc.base, "public")
+		tables, err := databaseFromSchema(tc.base, "public")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -99,12 +99,12 @@ func TestVectorAgainstDatabase(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want, err := tablesFromSchema(s, name)
+	want, err := databaseFromSchema(s, name)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if diff := diffTables(want, got); diff != "" {
-		t.Errorf("tablesFromSchema 和库里读出来的不一样：%s", diff)
+		t.Errorf("databaseFromSchema 和库里读出来的不一样：%s", diff)
 	}
 	if ddl, err = generate(ctx, s, conn); err != nil || strings.Contains(ddl, "ALTER TABLE") {
 		t.Errorf("再跑一遍应该无事可做，实际: %v\n%s", err, ddl)

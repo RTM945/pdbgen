@@ -21,6 +21,7 @@ type Mail struct {
 	params    string
 	awardList string
 
+	self     *Mail  // 指向自己，按值拷贝出来的副本对不上：SetXxx / Delete 会 panic
 	loaded   bool   // 对应数据库里的一行：查出来的，或者 Insert 过的
 	deleted  bool   // 标记了删除，提交前 flush 成 DELETE：SetXxx 会 panic
 	detached bool   // 脱离了事务：SetXxx / Delete 会 panic
@@ -52,7 +53,9 @@ var updateColumnsMail = []string{
 const selectColumnsMail = "\"id\", \"uid\", \"conf_id\", \"state\", \"receive_at\", \"params\", \"award_list\""
 
 func NewMail() *Mail {
-	return &Mail{}
+	o := &Mail{}
+	o.self = o
+	return o
 }
 
 func (o *Mail) Id() int64 {
@@ -64,6 +67,9 @@ func (o *Mail) Uid() int64 {
 }
 
 func (o *Mail) SetUid(v int64) {
+	if o.self != o {
+		dbctx.PanicCopied(o)
+	}
 	if o.deleted {
 		dbctx.PanicDeleted(o)
 	}
@@ -84,6 +90,9 @@ func (o *Mail) ConfId() int32 {
 }
 
 func (o *Mail) SetConfId(v int32) {
+	if o.self != o {
+		dbctx.PanicCopied(o)
+	}
 	if o.deleted {
 		dbctx.PanicDeleted(o)
 	}
@@ -104,6 +113,9 @@ func (o *Mail) State() int32 {
 }
 
 func (o *Mail) SetState(v int32) {
+	if o.self != o {
+		dbctx.PanicCopied(o)
+	}
 	if o.deleted {
 		dbctx.PanicDeleted(o)
 	}
@@ -124,6 +136,9 @@ func (o *Mail) ReceiveAt() int64 {
 }
 
 func (o *Mail) SetReceiveAt(v int64) {
+	if o.self != o {
+		dbctx.PanicCopied(o)
+	}
 	if o.deleted {
 		dbctx.PanicDeleted(o)
 	}
@@ -144,6 +159,9 @@ func (o *Mail) Params() string {
 }
 
 func (o *Mail) SetParams(v string) {
+	if o.self != o {
+		dbctx.PanicCopied(o)
+	}
 	if o.deleted {
 		dbctx.PanicDeleted(o)
 	}
@@ -164,6 +182,9 @@ func (o *Mail) AwardList() string {
 }
 
 func (o *Mail) SetAwardList(v string) {
+	if o.self != o {
+		dbctx.PanicCopied(o)
+	}
 	if o.deleted {
 		dbctx.PanicDeleted(o)
 	}
@@ -181,6 +202,9 @@ func (o *Mail) SetAwardList(v string) {
 
 // Delete 标记删除，提交前 flush 成 DELETE；同一事务里之后的查询都看不到这一行。
 func (o *Mail) Delete() {
+	if o.self != o {
+		dbctx.PanicCopied(o)
+	}
 	if o.detached {
 		dbctx.PanicDetached(o)
 	}
@@ -200,9 +224,16 @@ func (o *Mail) Identity() int64 { return o.id }
 
 func (o *Mail) IsDeleted() bool { return o.deleted }
 
-func (o *Mail) SnapshotState() dbctx.RecordState { return *o }
+func (o *Mail) SnapshotState() dbctx.RecordState {
+	s := *o
+	s.self = nil // 同一行的两个对象，快照要能直接比较
+	return s
+}
 
-func (o *Mail) RestoreState(s dbctx.RecordState) { *o = s.(Mail) }
+func (o *Mail) RestoreState(s dbctx.RecordState) {
+	*o = s.(Mail)
+	o.self = o
+}
 
 func (o *Mail) Detach() {
 	if o.loaded {
@@ -250,6 +281,10 @@ func scanMail(s dbctx.Scanner) (*Mail, error) {
 	if err := s.Scan(&o.id, &o.uid, &o.confId, &o.state, &o.receiveAt, &o.params, &o.awardList); err != nil {
 		return nil, err
 	}
+	if o.id == 0 {
+		return nil, dbctx.ErrZeroID
+	}
+	o.self = o
 	return o, nil
 }
 
@@ -274,6 +309,20 @@ func (t mail) queryUidConfId(ctx context.Context, q dbctx.Querier, uid int64, co
 
 func (t mail) ListByUidConfId(ctx context.Context, uid int64, confId int32) []*Mail {
 	return t.queryUidConfId(ctx, dbctx.ReaderFromCtx(ctx, DBName), uid, confId)
+}
+
+func (t mail) queryUidConfIds(ctx context.Context, q dbctx.Querier, uid int64, confIds []int32) []*Mail {
+	dbctx.CheckPredicate(ctx, "user_mail", dirtyMailUid|dirtyMailConfId)
+	if len(confIds) == 0 {
+		return nil
+	}
+	const query = "SELECT " + selectColumnsMail + " FROM \"public\".\"user_mail\" WHERE \"uid\" = $1 AND \"conf_id\" = ANY($2)"
+	return dbctx.QueryList(ctx, q, query, scanMail, uid, confIds)
+}
+
+// ListByUidConfIds 一次查 confIds 里的每一个值，只花一次往返。顺序不定，没有的行不在结果里；confIds 为空时不访问数据库。
+func (t mail) ListByUidConfIds(ctx context.Context, uid int64, confIds []int32) []*Mail {
+	return t.queryUidConfIds(ctx, dbctx.ReaderFromCtx(ctx, DBName), uid, confIds)
 }
 
 // selectTableMail 是 Select 链用的表信息。
@@ -390,6 +439,13 @@ func (s MailSelectByUidAndConfId) OrderByConfId() dbctx.Ordered[*Mail] {
 	return s.s.OrderBy("\"conf_id\"", dirtyMailConfId)
 }
 
+// ListByIds 按一组主键查，按主键从小到大返回，只花一次往返。重复的主键只算一个，没有的、本事务里删除了的
+// 不在结果里。和 GetById 一样先查缓存，本事务里读过的行不再查库；全都读过、或者一个主键都没给时不访问数据库。
+func (t mail) ListByIds(ctx context.Context, ids []int64) []*Mail {
+	const query = "SELECT " + selectColumnsMail + " FROM \"public\".\"user_mail\" WHERE \"id\" = ANY($1)"
+	return dbctx.QueryByIDs(ctx, dbctx.ReaderFromCtx(ctx, DBName), "user_mail", query, scanMail, ids)
+}
+
 // DeleteById 按主键标记删除，提交前 flush 成 DELETE；找不到返回 false。
 func (t mail) DeleteById(ctx context.Context, id int64) bool {
 	o := t.GetById(ctx, id)
@@ -406,22 +462,62 @@ func (t mail) GetAll(ctx context.Context) []*Mail {
 	return dbctx.QueryList(ctx, dbctx.ReaderFromCtx(ctx, DBName), selectAllMail, scanMail)
 }
 
-// Insert 插入一个 NewMail() 创建的新对象，主键由数据库生成并回填。
-func (t mail) Insert(ctx context.Context, o *Mail) {
-	if o.loaded {
-		panic("pdbgen: user_mail: Insert only accepts a new object from NewMail() that has not been inserted yet")
-	}
-	tx := dbctx.SQLTxFromCtx(ctx, DBName)
-	dbctx.GetOrAddCachedRecord(ctx, o) // 主键还是 0：只登记快照，回滚时恢复成插入前的样子
-	const query = "INSERT INTO \"public\".\"user_mail\" (\"uid\", \"conf_id\", \"state\", \"receive_at\", \"params\", \"award_list\") VALUES ($1, $2, $3, $4, $5, $6) RETURNING \"id\""
-	dbctx.InsertReturning(ctx, tx, query, &o.id,
+const insertMail = "INSERT INTO \"public\".\"user_mail\" (\"uid\", \"conf_id\", \"state\", \"receive_at\", \"params\", \"award_list\") VALUES ($1, $2, $3, $4, $5, $6) RETURNING \"id\""
+
+// insertArgsMail 是 insertMail 的参数。
+func insertArgsMail(o *Mail) []any {
+	return []any{
 		o.uid,
 		o.confId,
 		o.state,
 		o.receiveAt,
 		o.params,
 		o.awardList,
-	)
+	}
+}
+
+// Insert 插入一个 NewMail() 创建的新对象，主键由数据库生成并回填。一次插几行用 InsertAll。
+func (t mail) Insert(ctx context.Context, o *Mail) {
+	if o.self != o {
+		dbctx.PanicCopied(o)
+	}
+	if o.loaded {
+		panic("pdbgen: user_mail: Insert only accepts a new object from NewMail() that has not been inserted yet")
+	}
+	args := insertArgsMail(o)
+	tx := dbctx.SQLTxFromCtx(ctx, DBName)
+	dbctx.GetOrAddCachedRecord(ctx, o) // 主键还是 0：只登记快照，回滚时恢复成插入前的样子
+	dbctx.InsertReturning(ctx, tx, insertMail, &o.id, args...)
 	o.loaded, o.dirty = true, 0
 	dbctx.GetOrAddCachedRecord(ctx, o) // 主键回填后进身份表
+}
+
+// InsertAll 和按顺序逐个 Insert 一样，主键都回填，但只花一次往返；objs 为空时不访问数据库。
+// 有 nil、插入过的、重复的、按值拷贝的对象时 panic，一行都不插。有一行失败整个事务就失败。
+func (t mail) InsertAll(ctx context.Context, objs []*Mail) {
+	tx := dbctx.SQLTxFromCtx(ctx, DBName)
+	rows := make([][]any, len(objs))
+	seen := make(map[*Mail]bool, len(objs))
+	for i, o := range objs {
+		switch {
+		case o == nil:
+			dbctx.PanicNotNew("user_mail", i, "is nil")
+		case o.self != o:
+			dbctx.PanicCopied(o)
+		case o.loaded:
+			dbctx.PanicNotNew("user_mail", i, "has already been inserted")
+		case seen[o]:
+			dbctx.PanicNotNew("user_mail", i, "is listed twice")
+		}
+		seen[o] = true
+		rows[i] = insertArgsMail(o)
+	}
+	for _, o := range objs {
+		dbctx.GetOrAddCachedRecord(ctx, o) // 同 Insert：先登记插入前的快照
+	}
+	for i, id := range dbctx.InsertAllReturning(ctx, tx, insertMail, rows) {
+		o := objs[i]
+		o.id, o.loaded, o.dirty = id, true, 0
+		dbctx.GetOrAddCachedRecord(ctx, o) // 主键回填后进身份表
+	}
 }

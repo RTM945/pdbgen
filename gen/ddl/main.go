@@ -15,8 +15,11 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"maps"
 	"os"
+	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -24,6 +27,13 @@ import (
 
 	"pdbgen/readxml"
 )
+
+// Database 是要对照的 schema 里已经有的东西：从库里读（inspectDatabase），或者从旧的 pdb.xml 推（databaseFromSchema）。
+type Database struct {
+	Tables map[string]*DBTable
+	// Relations 是 schema 里已经占用的名字 → 被什么占着（"an index on table user"）。表、索引、序列、视图共用一套名字。
+	Relations map[string]string
+}
 
 type DBTable struct {
 	Name       string
@@ -50,7 +60,7 @@ type DBIndex struct {
 	Name    string
 	Unique  bool
 	Columns []string
-	Where   string // 部分索引的条件，pg_get_expr 反解出来的；普通索引为空
+	Where   string // 部分索引的条件，pg_get_expr 反解出来的写法（见 deparsedWhere）；普通索引为空
 	Def     string // pg_get_indexdef 里 USING 后面的部分：btree (uid, conf_id)
 	Invalid bool   // CREATE INDEX CONCURRENTLY 失败或者还没建完：查询用不上，唯一约束也不可靠
 }
@@ -77,13 +87,13 @@ func run(schemaFile, url, base string, out io.Writer) error {
 		return err
 	}
 	if base != "" {
-		existing := map[string]*DBTable{}
+		existing := &Database{}
 		if base != baseEmpty {
 			baseSchema, err := readxml.LoadSchema(base)
 			if err != nil {
 				return err
 			}
-			if existing, err = tablesFromSchema(baseSchema, schema.Schema); err != nil {
+			if existing, err = databaseFromSchema(baseSchema, schema.Schema); err != nil {
 				return err
 			}
 		}
@@ -176,20 +186,20 @@ func snakeColumns(variables []string) []string {
 
 // generate 读出库里 schema 下现有的表结构，生成 DDL。
 func generate(ctx context.Context, schema *readxml.Schema, conn *pgx.Conn) (string, error) {
-	dbTables, err := inspectDatabase(ctx, conn, schema.Schema)
+	db, err := inspectDatabase(ctx, conn, schema.Schema)
 	if err != nil {
 		return "", err
 	}
-	return generateFrom(schema, dbTables)
+	return generateFrom(schema, db)
 }
 
-// tablesFromSchema 返回 base 这份 pdb.xml 用 genddl 建出来的库里 schemaName 下的表结构，和 inspectDatabase 读出来的一样
-// （TestTablesFromSchemaMatchDatabase 核对）：-base 不连库时拿它当库里现有的。base 的 schema 不是 schemaName 时那里没有表。
-func tablesFromSchema(base *readxml.Schema, schemaName string) (map[string]*DBTable, error) {
+// databaseFromSchema 返回 base 这份 pdb.xml 用 genddl 建出来的库里 schemaName 下的表结构，和 inspectDatabase 读出来的一样
+// （TestGenerateAgainstDatabase 核对）：-base 不连库时拿它当库里现有的。base 的 schema 不是 schemaName 时那里没有表。
+func databaseFromSchema(base *readxml.Schema, schemaName string) (*Database, error) {
 	if err := checkSchema(base); err != nil {
 		return nil, err
 	}
-	result := make(map[string]*DBTable)
+	result := &Database{Tables: make(map[string]*DBTable), Relations: make(map[string]string)}
 	if base.Schema != schemaName {
 		return result, nil
 	}
@@ -225,20 +235,36 @@ func tablesFromSchema(base *readxml.Schema, schemaName string) (map[string]*DBTa
 			dbTable.Indexes[name] = DBIndex{Name: name, Unique: true, Columns: columns, Def: indexDef(columns)}
 		}
 		for _, index := range table.Indexes {
-			columns, where, err := indexDefinition(base, table, index)
+			columns, conds, err := indexDefinition(base, table, index)
 			if err != nil {
 				return nil, err
 			}
 			name := table.IndexName(index)
-			dbTable.Indexes[name] = DBIndex{Name: name, Unique: index.Unique, Columns: columns, Where: where, Def: indexDef(columns)}
+			dbTable.Indexes[name] = DBIndex{Name: name, Unique: index.Unique, Columns: columns, Where: deparsedWhere(conds), Def: indexDef(columns)}
 		}
-		result[table.Name] = dbTable
+		result.Tables[table.Name] = dbTable
+		result.Relations[table.Name] = "a table"
+		for name := range dbTable.Indexes {
+			result.Relations[name] = "an index on table " + table.Name
+		}
 	}
 	return result, nil
 }
 
-// generateFrom 按库里现有的表结构 dbTables 生成 DDL。输出包在 BEGIN / COMMIT 里：中途有一条失败，整个脚本都不生效。
-func generateFrom(schema *readxml.Schema, dbTables map[string]*DBTable) (string, error) {
+// checkNameFree 检查要新建的表、主键、索引的名字没有被占用。生成的语句不带 IF NOT EXISTS，执行时也会失败；
+// 这里提前报，并说清是被什么占着。
+func (db *Database) checkNameFree(schema *readxml.Schema, line int, table readxml.Table, name, attribute string) error {
+	if owner, ok := db.Relations[name]; ok {
+		return fmt.Errorf("%stable %s: the name %s is already used by %s in schema %s; set another one with %s",
+			schema.At(line), table.Name, name, owner, schema.Schema, attribute)
+	}
+	return nil
+}
+
+// generateFrom 按库里现有的结构 db 生成 DDL。输出包在 BEGIN / COMMIT 里：中途有一条失败，整个脚本都不生效。
+// 建表、建索引都不带 IF NOT EXISTS：生成之后库又变了、名字被占了时要失败，而不是跳过——少建一个唯一索引，
+// 去重就没有了，还没有人知道。
+func generateFrom(schema *readxml.Schema, db *Database) (string, error) {
 	if err := checkSchema(schema); err != nil {
 		return "", err
 	}
@@ -255,7 +281,7 @@ func generateFrom(schema *readxml.Schema, dbTables map[string]*DBTable) (string,
 	)
 
 	for _, table := range schema.Tables {
-		_, exists := dbTables[table.Name]
+		dbTable, exists := db.Tables[table.Name]
 
 		b.WriteString(
 			fmt.Sprintf(
@@ -268,7 +294,7 @@ func generateFrom(schema *readxml.Schema, dbTables map[string]*DBTable) (string,
 		)
 
 		if !exists {
-			if err := generateMissingTableDDL(&b, schema, table); err != nil {
+			if err := generateMissingTableDDL(&b, schema, table, db); err != nil {
 				return "", err
 			}
 
@@ -276,7 +302,7 @@ func generateFrom(schema *readxml.Schema, dbTables map[string]*DBTable) (string,
 			continue
 		}
 
-		if err := generateAlterDDL(&b, schema, table, dbTables); err != nil {
+		if err := generateAlterDDL(&b, schema, table, dbTable, db); err != nil {
 			return "", err
 		}
 
@@ -287,7 +313,7 @@ func generateFrom(schema *readxml.Schema, dbTables map[string]*DBTable) (string,
 	return b.String(), nil
 }
 
-func inspectDatabase(ctx context.Context, conn *pgx.Conn, schemaName string) (map[string]*DBTable, error) {
+func inspectDatabase(ctx context.Context, conn *pgx.Conn, schemaName string) (*Database, error) {
 	result := make(map[string]*DBTable)
 
 	rows, err := conn.Query(
@@ -553,19 +579,62 @@ GROUP BY
 
 	rows.Close()
 
-	return result, nil
+	relations, err := inspectRelations(ctx, conn, schemaName)
+	if err != nil {
+		return nil, err
+	}
+	return &Database{Tables: result, Relations: relations}, nil
 }
 
-func generateMissingTableDDL(b *strings.Builder, schema *readxml.Schema, table readxml.Table) error {
+// inspectRelations 读出 schema 里占用的全部名字。从 pg_class 读，不用 information_schema：后者看不到没有权限的对象。
+func inspectRelations(ctx context.Context, conn *pgx.Conn, schemaName string) (map[string]string, error) {
+	rows, err := conn.Query(ctx, `
+SELECT
+	c.relname,
+	CASE
+		WHEN x.indrelid IS NOT NULL THEN 'an index on table ' || t.relname
+		WHEN c.relispartition THEN 'a partition'
+		WHEN c.relkind IN ('r', 'p') THEN 'a table'
+		WHEN c.relkind = 'S' THEN 'a sequence'
+		WHEN c.relkind = 'v' THEN 'a view'
+		WHEN c.relkind = 'm' THEN 'a materialized view'
+		ELSE 'another object'
+	END
+FROM pg_class c
+JOIN pg_namespace n
+	ON n.oid = c.relnamespace
+LEFT JOIN pg_index x
+	ON x.indexrelid = c.oid
+LEFT JOIN pg_class t
+	ON t.oid = x.indrelid
+WHERE n.nspname = $1
+`, schemaName)
+	if err != nil {
+		return nil, err
+	}
+	relations := make(map[string]string)
+	var name, owner string
+	_, err = pgx.ForEachRow(rows, []any{&name, &owner}, func() error {
+		relations[name] = owner
+		return nil
+	})
+	return relations, err
+}
+
+func generateMissingTableDDL(b *strings.Builder, schema *readxml.Schema, table readxml.Table, db *Database) error {
 	bean, err := readxml.FindBean(schema, table.Bean)
 	if err != nil {
 		return fmt.Errorf("%stable %s: %w", schema.At(table.Line), table.Name, err)
 	}
 
+	if err := db.checkNameFree(schema, table.Line, table, table.Name, `<table name="...">`); err != nil {
+		return err
+	}
+
 	// CREATE TABLE
 	fmt.Fprintf(
 		b,
-		"CREATE TABLE IF NOT EXISTS %s.%s (\n",
+		"CREATE TABLE %s.%s (\n",
 		quoteIdent(schema.Schema),
 		quoteIdent(table.Name),
 	)
@@ -616,14 +685,14 @@ func generateMissingTableDDL(b *strings.Builder, schema *readxml.Schema, table r
 
 	// PRIMARY KEY / IDENTITY
 	if table.PrimaryKey != nil {
-		if err := generatePrimaryKeyDDL(b, schema, table, table.PrimaryKey.AutoIncrement); err != nil {
+		if err := generatePrimaryKeyDDL(b, schema, table, table.PrimaryKey.AutoIncrement, db); err != nil {
 			return err
 		}
 	}
 
 	// INDEX
 	for _, index := range table.Indexes {
-		if err := generateIndexDDL(b, schema, table, index); err != nil {
+		if err := generateIndexDDL(b, schema, table, index, db); err != nil {
 			return err
 		}
 
@@ -638,8 +707,12 @@ func generatePrimaryKeyDDL(
 	schema *readxml.Schema,
 	table readxml.Table,
 	addIdentity bool,
+	db *Database,
 ) error {
 	pk := table.PrimaryKey
+	if err := db.checkNameFree(schema, pk.Line, table, table.PrimaryKeyName(), `<primaryKey name="...">`); err != nil {
+		return err
+	}
 
 	var actions []string
 
@@ -682,9 +755,13 @@ func generateIndexDDL(
 	schema *readxml.Schema,
 	table readxml.Table,
 	index readxml.Index,
+	db *Database,
 ) error {
-	columns, where, err := indexDefinition(schema, table, index)
+	columns, conds, err := indexDefinition(schema, table, index)
 	if err != nil {
+		return err
+	}
+	if err := db.checkNameFree(schema, index.Line, table, table.IndexName(index), `<index name="...">`); err != nil {
 		return err
 	}
 
@@ -694,7 +771,7 @@ func generateIndexDDL(
 		b.WriteString("UNIQUE ")
 	}
 
-	b.WriteString("INDEX IF NOT EXISTS ")
+	b.WriteString("INDEX ")
 	b.WriteString(quoteIdent(table.IndexName(index)))
 
 	b.WriteString(" ON ")
@@ -713,9 +790,9 @@ func generateIndexDDL(
 
 	b.WriteString(")")
 
-	if where != "" {
+	if len(conds) > 0 {
 		b.WriteString(" WHERE ")
-		b.WriteString(where)
+		b.WriteString(readxml.WhereSQL(conds, quoteIdent))
 	}
 
 	b.WriteString(";\n")
@@ -723,9 +800,9 @@ func generateIndexDDL(
 	return nil
 }
 
-// indexDefinition 返回索引的列（snake_case）和部分索引的条件 SQL（普通索引为空）。
+// indexDefinition 返回索引的列（snake_case）和部分索引的条件（普通索引为空）。
 // 部分索引可以不写 variable，这时建在主键上：只为了按条件挑出行，索引列本身用不上。
-func indexDefinition(schema *readxml.Schema, table readxml.Table, index readxml.Index) ([]string, string, error) {
+func indexDefinition(schema *readxml.Schema, table readxml.Table, index readxml.Index) ([]string, []readxml.Condition, error) {
 	var columns []string
 	for _, column := range readxml.SplitTrimSpace(index.Variable) {
 		columns = append(columns, readxml.SnakeCase(column))
@@ -733,44 +810,81 @@ func indexDefinition(schema *readxml.Schema, table readxml.Table, index readxml.
 
 	if index.Where == "" {
 		if len(columns) == 0 {
-			return nil, "", fmt.Errorf("table %s has empty index", table.Name)
+			return nil, nil, fmt.Errorf("table %s has empty index", table.Name)
 		}
-		return columns, "", nil
+		return columns, nil, nil
 	}
 
 	if index.Method == "" {
-		return nil, "", fmt.Errorf("table %s: partial index (where=%q) needs a method name", table.Name, index.Where)
+		return nil, nil, fmt.Errorf("table %s: partial index (where=%q) needs a method name", table.Name, index.Where)
 	}
 	if table.PrimaryKey == nil {
-		return nil, "", fmt.Errorf("table %s has no primary key", table.Name)
+		return nil, nil, fmt.Errorf("table %s has no primary key", table.Name)
 	}
 	bean, err := readxml.FindBean(schema, table.Bean)
 	if err != nil {
-		return nil, "", err
+		return nil, nil, err
 	}
 	conds, err := readxml.ParseWhere(bean, table.PrimaryKey.Variable, index.Where)
 	if err != nil {
-		return nil, "", fmt.Errorf("table %s: %w", table.Name, err)
+		return nil, nil, fmt.Errorf("table %s: %w", table.Name, err)
 	}
 	if len(columns) == 0 {
 		columns = snakeColumns(table.PrimaryKey.Variables())
 	}
-	return columns, readxml.WhereSQL(conds, quoteIdent), nil
+	return columns, conds, nil
 }
 
 // indexDef 是 genddl 建出来的索引在 pg_get_indexdef 里的写法，去掉引号：它只给需要引号的列名加引号。
 func indexDef(columns []string) string { return "btree (" + strings.Join(columns, ", ") + ")" }
 
-// normalizePredicate 把条件 SQL 化成可比较的形式。PostgreSQL 存的是自己反解的写法：
-// "x" = 0 存成 (x = 0)，-1 存成 '-1'::integer，所以去掉括号、引号和类型转换再比。
-// 条件只有 bool 列和整数常量，去掉这些不会把两个不同的条件变成一样。
-func normalizePredicate(s string) string {
-	s = strings.NewReplacer("::integer", "", "::bigint", "", "::smallint", "", "(", "", ")", "", `"`, "", "'", "").Replace(s)
-	return strings.ToLower(strings.Join(strings.Fields(s), " "))
+// deparsedWhere 是条件存进库之后 pg_get_expr 反解出来的写法，和库里的逐字比：条件只有 AND 连起来的 bool 列和
+// 列 = 整数，反解的写法是确定的（TestPredicateRoundTrip 在真实的库上核对）。不去猜两个写法不同的表达式是不是一个意思：
+// 比如去掉括号再比，NOT (a AND b) 就和 NOT a AND b 一样了。认不出来的当成对不上，报错让人看。
+func deparsedWhere(conds []readxml.Condition) string {
+	parts := make([]string, len(conds))
+	for i, c := range conds {
+		col := c.Column
+		if !plainIdent.MatchString(quoteIdent(col)) {
+			col = quoteIdent(col)
+		}
+		switch {
+		case c.Bool && c.Value == "true":
+			parts[i] = col
+		case c.Bool:
+			parts[i] = "(NOT " + col + ")"
+		default:
+			parts[i] = "(" + col + " = " + deparsedInt(c.Value) + ")"
+		}
+	}
+	if len(parts) == 1 {
+		return parts[0]
+	}
+	if len(parts) == 0 {
+		return ""
+	}
+	return "(" + strings.Join(parts, " AND ") + ")"
 }
 
-func generateAlterDDL(b *strings.Builder, schema *readxml.Schema, table readxml.Table, dbTables map[string]*DBTable) error {
-	dbTable := dbTables[table.Name]
+// deparsedInt 是整数常量反解出来的写法：7，'-1'::integer，'5000000000'::bigint。类型看值的大小，和列的类型无关。
+func deparsedInt(value string) string {
+	n, _ := strconv.ParseInt(value, 10, 64) // ParseWhere 检查过
+	switch {
+	case n != int64(int32(n)):
+		return "'" + value + "'::bigint"
+	case n < 0:
+		return "'" + value + "'::integer"
+	}
+	return value
+}
+
+// plainIdent 是可以不加引号的名字加了引号的样子。PostgreSQL 反解时只给关键字和特殊的名字加引号，关键字表各版本不同，
+// 所以库里读出来的先去掉这种引号再比；大写、特殊字符的名字引号不能去，"Paid" 和 paid 是两列。
+var plainIdent = regexp.MustCompile(`"([a-z_][a-z0-9_]*)"`)
+
+func unquotePlain(s string) string { return plainIdent.ReplaceAllString(s, "$1") }
+
+func generateAlterDDL(b *strings.Builder, schema *readxml.Schema, table readxml.Table, dbTable *DBTable, db *Database) error {
 	bean, err := readxml.FindBean(schema, table.Bean)
 	if err != nil {
 		return fmt.Errorf("%stable %s: %w", schema.At(table.Line), table.Name, err)
@@ -826,15 +940,16 @@ func generateAlterDDL(b *strings.Builder, schema *readxml.Schema, table readxml.
 		}
 
 		if normalizeDBType(existing.DataType) != normalizeDBType(expectedType) {
-			return fmt.Errorf("%stable %s column %s type mismatch: db=%s xml=%s", schema.At(variable.Line), table.Name, columnName, existing.DataType, expectedType)
+			return fmt.Errorf("%stable %s column %s type mismatch: db=%s xml=%s; genddl never changes a column type, because it can rewrite and lock the whole table and lose data: change it by hand, then run genddl again", schema.At(variable.Line), table.Name, columnName, existing.DataType, expectedType)
 		}
 
 		if existing.IsNullable {
-			return fmt.Errorf("%stable %s column %s is nullable, XML requires NOT NULL", schema.At(variable.Line), table.Name, columnName)
+			return fmt.Errorf("%stable %s column %s is nullable, XML requires NOT NULL; fill the NULL rows and SET NOT NULL by hand, then run genddl again", schema.At(variable.Line), table.Name, columnName)
 		}
 	}
 
 	if len(addColumns) > 0 {
+		writeRenameWarning(b, schema, table, bean, dbTable)
 		fmt.Fprintf(
 			b,
 			"ALTER TABLE %s.%s\n\t%s;\n\n",
@@ -856,7 +971,7 @@ func generateAlterDDL(b *strings.Builder, schema *readxml.Schema, table readxml.
 				schema.At(table.PrimaryKey.Line), table.Name, pkColumn.Name)
 		}
 		if dbTable.PrimaryKey == nil {
-			if err := generatePrimaryKeyDDL(b, schema, table, addIdentity); err != nil {
+			if err := generatePrimaryKeyDDL(b, schema, table, addIdentity, db); err != nil {
 				return err
 			}
 		} else {
@@ -903,15 +1018,8 @@ func generateAlterDDL(b *strings.Builder, schema *readxml.Schema, table readxml.
 		existing, exists := dbTable.Indexes[table.IndexName(index)]
 
 		if !exists {
-			// 索引的名字在 schema 里是公用的：建在别的表上的同名索引会让 CREATE INDEX IF NOT EXISTS 什么都不做
-			for _, other := range dbTables {
-				if _, ok := other.Indexes[table.IndexName(index)]; ok {
-					return fmt.Errorf("%stable %s: table %s already has an index named %s; set another one with <index name=\"...\">",
-						schema.At(index.Line), table.Name, other.Name, table.IndexName(index))
-				}
-			}
 			b.WriteString("-- This blocks writes to the table until it is done. For a large table, run it by itself as CREATE INDEX CONCURRENTLY instead.\n")
-			if err := generateIndexDDL(b, schema, table, index); err != nil {
+			if err := generateIndexDDL(b, schema, table, index, db); err != nil {
 				return err
 			}
 
@@ -919,14 +1027,15 @@ func generateAlterDDL(b *strings.Builder, schema *readxml.Schema, table readxml.
 			continue
 		}
 
-		expectedColumns, expectedWhere, err := indexDefinition(schema, table, index)
+		expectedColumns, conds, err := indexDefinition(schema, table, index)
 		if err != nil {
 			return err
 		}
+		expectedWhere := deparsedWhere(conds)
 
 		if existing.Unique != index.Unique || !slices.Equal(existing.Columns, expectedColumns) ||
-			normalizePredicate(existing.Where) != normalizePredicate(expectedWhere) {
-			return fmt.Errorf("%stable %s index %s definition mismatch: db unique=%v columns=%v where=%q, xml unique=%v columns=%v where=%q",
+			unquotePlain(existing.Where) != expectedWhere {
+			return fmt.Errorf("%stable %s index %s definition mismatch: db unique=%v columns=%v where=%q, xml unique=%v columns=%v where=%q; genddl never drops an index: drop or rename the old one by hand, then run genddl again",
 				schema.At(index.Line), table.Name, table.IndexName(index),
 				existing.Unique, existing.Columns, existing.Where, index.Unique, expectedColumns, expectedWhere)
 		}
@@ -941,6 +1050,23 @@ func generateAlterDDL(b *strings.Builder, schema *readxml.Schema, table readxml.
 	}
 
 	return nil
+}
+
+// writeRenameWarning 在加列的语句前面提醒：库里有 pdb.xml 没有的列时，新列可能是它改了名字。genddl 分不清改名和
+// 删一列、加一列；照着加列，新列全是默认值，数据留在旧列里，业务看到的就是数据清零了。
+func writeRenameWarning(b *strings.Builder, schema *readxml.Schema, table readxml.Table, bean *readxml.Bean, dbTable *DBTable) {
+	extra := maps.Clone(dbTable.Columns)
+	for _, v := range bean.Variables {
+		delete(extra, readxml.SnakeCase(v.Name))
+	}
+	if len(extra) == 0 {
+		return
+	}
+	names := quoteIdents(slices.Sorted(maps.Keys(extra)))
+	fmt.Fprintf(b, "-- WARNING: the database has columns that are not in pdb.xml: %s.\n"+
+		"-- If a column was renamed, do not run this ADD COLUMN: the new column would only hold the default value, and the data would stay in the old one.\n"+
+		"-- Rename it instead: ALTER TABLE %s.%s RENAME COLUMN \"old\" TO \"new\";\n",
+		strings.Join(names, ", "), quoteIdent(schema.Schema), quoteIdent(table.Name))
 }
 
 // advanceIdentitySQL 让刚加上的 identity 从已有的行后面接着发：ADD GENERATED 不看表里的数据，从 START 开始会撞上已有的主键。

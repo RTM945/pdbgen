@@ -496,6 +496,24 @@ func TestDirtyRecordNotOverwritten(t *testing.T) {
 	}
 }
 
+// TestSwallowedRowChangedStillRollsBack 业务在回调里 recover 了 ErrRowChanged，事务也不能提交：改过的对象是按旧值算的。
+func TestSwallowedRowChangedStillRollsBack(t *testing.T) {
+	uid := time.Now().UnixNano()
+	id := insertEnvelope(t, uid)
+	err := withUID(t.Context(), uid, func(ctx context.Context) error {
+		ptable.UserRedEnvelopeTable.GetById(ctx, id).SetTotal(5)
+		execOutside(t, `UPDATE public.user_red_envelope SET total = 100 WHERE id = $1`, id)
+		catchPanic(t, func() { ptable.UserRedEnvelopeTable.GetByUidActId(ctx, uid, 1) })
+		return nil
+	})
+	if !errors.Is(err, ErrRowChanged) {
+		t.Errorf("期望 ErrRowChanged，实际 %v", err)
+	}
+	if v := selectRedEnvelope(t, t.Context(), uid, 1); v.Total() != 100 {
+		t.Errorf("别人的修改应该还在，实际 total=%d", v.Total())
+	}
+}
+
 // TestQueryResultMatchesPredicate 任务书里的场景：A 不持锁读一封邮件，B 持锁把 conf_id 改成 99 并提交，
 // A 再查 conf_id=99。返回的对象必须满足条件，并且仍然只读。TestForeignRecordReadConsistency 是同一个场景的其余部分。
 func TestQueryResultMatchesPredicate(t *testing.T) {
@@ -709,7 +727,14 @@ func TestCommitSerializationFailure(t *testing.T) {
 	}
 }
 
-// TestNotCommitted COMMIT 的错误分类：能证明没提交的才按回滚处理，其余都是结果不确定。
+// notSentError 是 pgx 确定还没发出任何数据的错误（pgconn.SafeToRetry）。
+type notSentError struct{}
+
+func (notSentError) Error() string     { return "not sent" }
+func (notSentError) SafeToRetry() bool { return true }
+
+// TestNotCommitted COMMIT 的错误分类：能证明没提交的才按回滚处理，其余都是结果不确定。错误是构造的；
+// 真实的库上能产生的（延迟约束、串行化失败、连接断开、等超时）见 TestCommit*。
 func TestNotCommitted(t *testing.T) {
 	pg := func(severity, code string) error { return &pgconn.PgError{SeverityUnlocalized: severity, Code: code} }
 	for name, tc := range map[string]struct {
@@ -724,6 +749,9 @@ func TestNotCommitted(t *testing.T) {
 		"包装过的":               {fmt.Errorf("commit: %w", pg("ERROR", "23503")), true},
 		"管理员断开连接":            {pg("FATAL", "57P01"), false},
 		"数据库崩溃":              {pg("PANIC", "XX000"), false},
+		"08007 事务结果未知":       {pg("ERROR", "08007"), false},
+		"40003 语句是否完成未知":     {pg("ERROR", "40003"), false},
+		"没有发出去":              {fmt.Errorf("commit: %w", notSentError{}), true},
 		"代理报的错":              {&pgconn.PgError{Severity: "ERROR", Code: "08P01"}, false},
 		"连接断开":               {io.ErrUnexpectedEOF, false},
 		"等超时":                {context.DeadlineExceeded, false},

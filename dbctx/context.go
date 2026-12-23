@@ -1,10 +1,12 @@
 package dbctx
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"math/bits"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -30,12 +32,16 @@ type Scanner interface {
 	Scan(dest ...any) error
 }
 
+// ErrZeroID：查到或者插入了主键是 0 的行。0 表示"还没插入的新对象"，当成正常的行会绕过身份表和锁的核对，
+// 所以结束当前的 Procedure / Query。这样的行只能是绕过自增写进去的（COPY、OVERRIDING SYSTEM VALUE、触发器），要人工改掉主键。
+var ErrZeroID = errors.New("the row has primary key 0, which is reserved for objects that are not inserted yet; change its id in the database")
+
 // RecordState 是生成代码的整条实体快照，运行时只负责保存和回传。
 type RecordState any
 
 // Flusher 是生成的实体。Transaction 收集它们，提交前把修改合并成一个 Batch 落库。
 type Flusher interface {
-	// TableName 和 Identity 给出一行的身份；Identity 为 0 表示还没 Insert。
+	// TableName 和 Identity 给出一行的身份；Identity 为 0 表示还没 Insert（数据库里不能有主键是 0 的行，见 ErrZeroID）。
 	TableName() string
 	Identity() int64
 
@@ -299,12 +305,70 @@ func QueryList[T Flusher](ctx context.Context, q Querier, query string, scan fun
 	return result
 }
 
+// QueryByIDs 按一组主键查，按主键从小到大返回；ids 里重复的只算一个，没有的、本事务里删除了的不在结果里。
+// 和 GetById 一样先查身份表，只有本事务还没读过的才发 SQL（query 的 $1 是主键数组）。
+func QueryByIDs[T Flusher](ctx context.Context, q Querier, table, query string, scan func(Scanner) (T, error), ids []int64) []T {
+	var result []T
+	missing := slices.Compact(slices.Sorted(slices.Values(ids)))
+	if txn, ok := TransactionFromCtxOptional(ctx); ok {
+		missing = slices.DeleteFunc(missing, func(id int64) bool {
+			rec, ok := txn.GetCachedRecord(table, id)
+			if ok && !rec.IsDeleted() {
+				result = append(result, rec.(T))
+			}
+			return ok
+		})
+	}
+	if len(missing) > 0 {
+		result = append(result, QueryList(ctx, q, query, scan, missing)...)
+	}
+	slices.SortFunc(result, func(a, b T) int { return cmp.Compare(a.Identity(), b.Identity()) })
+	return result
+}
+
 // InsertReturning 执行生成代码的 INSERT ... RETURNING <主键>，把主键写进 id。
 // SQL 出错（比如撞了唯一索引）时结束当前的 Procedure（见 abort）。
 func InsertReturning(ctx context.Context, tx SQLTx, query string, id *int64, args ...any) {
-	if err := tx.QueryRow(ctx, query, args...).Scan(id); err != nil {
+	err := tx.QueryRow(ctx, query, args...).Scan(id)
+	if err == nil && *id == 0 {
+		err = ErrZeroID
+	}
+	if err != nil {
 		fail(query, err)
 	}
+}
+
+// InsertAllReturning 在一次往返里逐行执行 query（INSERT ... RETURNING 主键），返回每一行的主键，顺序和 rows 一样。
+// 有一行失败整个事务就失败。rows 是空的时候不访问数据库。
+func InsertAllReturning(ctx context.Context, tx SQLTx, query string, rows [][]any) []int64 {
+	if len(rows) == 0 {
+		return nil
+	}
+	batch := &pgx.Batch{}
+	for _, args := range rows {
+		batch.Queue(query, args...)
+	}
+	br := tx.SendBatch(ctx, batch)
+	ids := make([]int64, len(rows))
+	for i := range ids {
+		err := br.QueryRow().Scan(&ids[i])
+		if err == nil && ids[i] == 0 {
+			err = ErrZeroID
+		}
+		if err != nil {
+			_ = br.Close()
+			fail(query, fmt.Errorf("row %d of %d: %w", i+1, len(rows), err))
+		}
+	}
+	if err := br.Close(); err != nil {
+		fail(query, err)
+	}
+	return ids
+}
+
+// PanicNotNew 报告 InsertAll 的第 i 个对象（从 0 数）不能插入。
+func PanicNotNew(table string, i int, reason string) {
+	panic(fmt.Sprintf("pdbgen: %s: InsertAll: object %d %s; nothing was inserted", table, i, reason))
 }
 
 // CheckPredicate 是事务里条件查询的守卫：table 表有记录在 columns 这些列上改了、还没落库时 panic。
@@ -338,6 +402,14 @@ func PanicDetached(rec Flusher) {
 // PanicDeleted 是生成代码 SetXxx 的守卫：实体标记了删除，改了也不会落库。
 func PanicDeleted(rec Flusher) {
 	panic(fmt.Sprintf("pdbgen: %s id=%d has been deleted, so changes would not be saved", rec.TableName(), rec.Identity()))
+}
+
+// PanicCopied 是生成代码 SetXxx / Delete 的守卫：对象是按值拷贝出来的。事务只认原来那个指针，改副本不会落库。
+func PanicCopied(rec Flusher) {
+	panic(fmt.Sprintf(
+		"pdbgen: %s id=%d: this object is a copy (or was not created by NewXxx), so changes would not be saved. Use the pointer that the query or NewXxx returned",
+		rec.TableName(), rec.Identity(),
+	))
 }
 
 // PanicForeign 是生成代码 SetXxx / Delete 的守卫：这一行由一把当前事务没有持有的锁保护（见 Owned）。

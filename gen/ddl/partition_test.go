@@ -84,12 +84,12 @@ func TestGeneratePartitionedAgainstDatabase(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		want, err := tablesFromSchema(s, name)
+		want, err := databaseFromSchema(s, name)
 		if err != nil {
 			t.Fatal(err)
 		}
 		if diff := diffTables(want, got); diff != "" {
-			t.Fatalf("tablesFromSchema 和库里读出来的不一样：%s", diff)
+			t.Fatalf("databaseFromSchema 和库里读出来的不一样：%s", diff)
 		}
 	}
 
@@ -137,7 +137,7 @@ func TestPartitionNames(t *testing.T) {
 		t.Errorf("分区名超长应该报错，实际: %v", err)
 	}
 	s = partitionSchema(t, "public", `<partition variable="uid" days="0"/>`, "")
-	if _, err := generateFrom(s, nil); err == nil || !strings.Contains(err.Error(), "pdb.xml:9: table \"msg\": <partition> days=0 must be") {
+	if _, err := generateFrom(s, &Database{}); err == nil || !strings.Contains(err.Error(), "pdb.xml:9: table \"msg\": <partition> days=0 must be") {
 		t.Errorf("days 不对应该报错，实际: %v", err)
 	}
 }

@@ -184,6 +184,7 @@ func (p *parser) table(n *node) Table {
 				"where":    &ix.Where,
 				"method":   &ix.Method,
 				"name":     &ix.Name,
+				"batch":    &ix.Batch,
 			})
 			p.leaf(c)
 			t.Indexes = append(t.Indexes, ix)

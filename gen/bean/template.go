@@ -29,6 +29,7 @@ type {{ .TypeName }} struct {
 	{{ .Name }} {{ .GoType }}
 {{- end }}
 
+	self     *{{ .TypeName }} // 指向自己，按值拷贝出来的副本对不上：SetXxx / Delete 会 panic
 	loaded   bool   // 对应数据库里的一行：查出来的，或者 Insert 过的
 	deleted  bool   // 标记了删除，提交前 flush 成 DELETE：SetXxx 会 panic
 	detached bool   // 脱离了事务：SetXxx / Delete 会 panic
@@ -58,7 +59,9 @@ var updateColumns{{ .TypeName }} = []string{
 const selectColumns{{ .TypeName }} = "{{ .SelectColumns }}"
 
 func New{{ .TypeName }}() *{{ .TypeName }} {
-	return &{{ .TypeName }}{}
+	o := &{{ .TypeName }}{}
+	o.self = o
+	return o
 }
 
 func (o *{{ .TypeName }}) {{ .PK.MethodName }}() int64 {
@@ -76,6 +79,9 @@ func (o *{{ $.TypeName }}) {{ .MethodName }}() {{ .GoType }} {
 
 func (o *{{ $.TypeName }}) Set{{ .MethodName }}(v {{ .GoType }}) {
 {{- end }}
+	if o.self != o {
+		dbctx.PanicCopied(o)
+	}
 	if o.deleted {
 		dbctx.PanicDeleted(o)
 	}
@@ -99,6 +105,9 @@ func (o *{{ $.TypeName }}) Set{{ .MethodName }}(v {{ .GoType }}) {
 {{ end }}
 // Delete 标记删除，提交前 flush 成 DELETE；同一事务里之后的查询都看不到这一行。
 func (o *{{ .TypeName }}) Delete() {
+	if o.self != o {
+		dbctx.PanicCopied(o)
+	}
 	if o.detached {
 		dbctx.PanicDetached(o)
 	}
@@ -120,9 +129,16 @@ func (o *{{ .TypeName }}) Identity() int64 { return o.{{ .PK.Name }} }
 
 func (o *{{ .TypeName }}) IsDeleted() bool { return o.deleted }
 
-func (o *{{ .TypeName }}) SnapshotState() dbctx.RecordState { return *o }
+func (o *{{ .TypeName }}) SnapshotState() dbctx.RecordState {
+	s := *o
+	s.self = nil // 同一行的两个对象，快照要能直接比较
+	return s
+}
 
-func (o *{{ .TypeName }}) RestoreState(s dbctx.RecordState) { *o = s.({{ .TypeName }}) }
+func (o *{{ .TypeName }}) RestoreState(s dbctx.RecordState) {
+	*o = s.({{ .TypeName }})
+	o.self = o
+}
 
 func (o *{{ .TypeName }}) Detach() {
 	if o.loaded {
@@ -169,10 +185,21 @@ func scan{{ .TypeName }}(s dbctx.Scanner) (*{{ .TypeName }}, error) {
 	if err := s.Scan({{ range $i, $f := .ReadFields }}{{ if $i }}, {{ end }}&o.{{ $f.Name }}{{ end }}); err != nil {
 		return nil, err
 	}
+	if o.{{ .PK.Name }} == 0 {
+		return nil, dbctx.ErrZeroID
+	}
+	o.self = o
 	return o, nil
 }
 {{ template "queries" . }}
 {{- template "selects" . }}
+// ListBy{{ .PK.MethodName }}s 按一组主键查，按主键从小到大返回，只花一次往返。重复的主键只算一个，没有的、本事务里删除了的
+// 不在结果里。和 GetBy{{ .PK.MethodName }} 一样先查缓存，本事务里读过的行不再查库；全都读过、或者一个主键都没给时不访问数据库。
+func (t {{ .ReceiverName }}) ListBy{{ .PK.MethodName }}s(ctx context.Context, {{ .PK.Name }}s []int64) []*{{ .TypeName }} {
+	const query = "SELECT " + selectColumns{{ .TypeName }} + " FROM {{ .SQLTable }} WHERE {{ .PK.Column }} = ANY($1)"
+	return dbctx.QueryByIDs(ctx, dbctx.ReaderFromCtx(ctx, DBName), "{{ .TableName }}", query, scan{{ .TypeName }}, {{ .PK.Name }}s)
+}
+
 // DeleteBy{{ .PK.MethodName }} 按主键标记删除，提交前 flush 成 DELETE；找不到返回 false。
 func (t {{ .ReceiverName }}) DeleteBy{{ .PK.MethodName }}(ctx context.Context, {{ .PK.Name }} int64) bool {
 	o := t.GetBy{{ .PK.MethodName }}(ctx, {{ .PK.Name }})
@@ -189,26 +216,66 @@ func (t {{ .ReceiverName }}) GetAll(ctx context.Context) []*{{ .TypeName }} {
 	return dbctx.QueryList(ctx, dbctx.ReaderFromCtx(ctx, DBName), selectAll{{ .TypeName }}, scan{{ .TypeName }})
 }
 
-// Insert 插入一个 New{{ .TypeName }}() 创建的新对象，主键由数据库生成并回填。
-func (t {{ .ReceiverName }}) Insert(ctx context.Context, o *{{ .TypeName }}) {
-	if o.loaded {
-		panic("pdbgen: {{ .TableName }}: Insert only accepts a new object from New{{ .TypeName }}() that has not been inserted yet")
-	}
+const insert{{ .TypeName }} = "INSERT INTO {{ .SQLTable }} ({{ .InsertColumns }}) VALUES ({{ .InsertValues }}) RETURNING {{ .PK.Column }}"
+
+// insertArgs{{ .TypeName }} 是 insert{{ .TypeName }} 的参数。
+func insertArgs{{ .TypeName }}(o *{{ .TypeName }}) []any {
 {{- range .UpdateFields }}{{ if .Dims }}
 	if o.{{ .Name }} == "" {
 		panic("pdbgen: {{ $.TableName }}: call Set{{ .MethodName }} before Insert; a vector column has no default value")
 	}
 {{- end }}{{ end }}
-	tx := dbctx.SQLTxFromCtx(ctx, DBName)
-	dbctx.GetOrAddCachedRecord(ctx, o) // 主键还是 0：只登记快照，回滚时恢复成插入前的样子
-	const query = "INSERT INTO {{ .SQLTable }} ({{ .InsertColumns }}) VALUES ({{ .InsertValues }}) RETURNING {{ .PK.Column }}"
-	dbctx.InsertReturning(ctx, tx, query, &o.{{ .PK.Name }},
+	return []any{
 {{- range .UpdateFields }}
 		o.{{ .Name }},
 {{- end }}
-	)
+	}
+}
+
+// Insert 插入一个 New{{ .TypeName }}() 创建的新对象，主键由数据库生成并回填。一次插几行用 InsertAll。
+func (t {{ .ReceiverName }}) Insert(ctx context.Context, o *{{ .TypeName }}) {
+	if o.self != o {
+		dbctx.PanicCopied(o)
+	}
+	if o.loaded {
+		panic("pdbgen: {{ .TableName }}: Insert only accepts a new object from New{{ .TypeName }}() that has not been inserted yet")
+	}
+	args := insertArgs{{ .TypeName }}(o)
+	tx := dbctx.SQLTxFromCtx(ctx, DBName)
+	dbctx.GetOrAddCachedRecord(ctx, o) // 主键还是 0：只登记快照，回滚时恢复成插入前的样子
+	dbctx.InsertReturning(ctx, tx, insert{{ .TypeName }}, &o.{{ .PK.Name }}, args...)
 	o.loaded, o.dirty = true, 0
 	dbctx.GetOrAddCachedRecord(ctx, o) // 主键回填后进身份表
+}
+
+// InsertAll 和按顺序逐个 Insert 一样，主键都回填，但只花一次往返；objs 为空时不访问数据库。
+// 有 nil、插入过的、重复的、按值拷贝的对象时 panic，一行都不插。有一行失败整个事务就失败。
+func (t {{ .ReceiverName }}) InsertAll(ctx context.Context, objs []*{{ .TypeName }}) {
+	tx := dbctx.SQLTxFromCtx(ctx, DBName)
+	rows := make([][]any, len(objs))
+	seen := make(map[*{{ .TypeName }}]bool, len(objs))
+	for i, o := range objs {
+		switch {
+		case o == nil:
+			dbctx.PanicNotNew("{{ .TableName }}", i, "is nil")
+		case o.self != o:
+			dbctx.PanicCopied(o)
+		case o.loaded:
+			dbctx.PanicNotNew("{{ .TableName }}", i, "has already been inserted")
+		case seen[o]:
+			dbctx.PanicNotNew("{{ .TableName }}", i, "is listed twice")
+		}
+		seen[o] = true
+		rows[i] = insertArgs{{ .TypeName }}(o)
+	}
+	for _, o := range objs {
+		dbctx.GetOrAddCachedRecord(ctx, o) // 同 Insert：先登记插入前的快照
+	}
+	for i, id := range dbctx.InsertAllReturning(ctx, tx, insert{{ .TypeName }}, rows) {
+		o := objs[i]
+		o.{{ .PK.Name }}, o.loaded, o.dirty = id, true, 0
+		dbctx.GetOrAddCachedRecord(ctx, o) // 主键回填后进身份表
+	}
 }
 `
 
@@ -221,10 +288,18 @@ func (t {{ $.ReceiverName }}) {{ .Func }}(ctx context.Context, q dbctx.Querier{{
 {{- if .PartitionArgs }}
 	dbctx.CheckPartitionRange("{{ $.TableName }}", {{ .PartitionArgs }})
 {{- end }}
+{{- if .BatchArg }}
+	if len({{ .BatchArg }}) == 0 {
+		return nil
+	}
+{{- end }}
 	const query = "SELECT " + selectColumns{{ $.TypeName }} + " FROM {{ $.SQLTable }} WHERE {{ .Where }}"
 	return dbctx.Query{{ if .IsList }}List{{ else }}One{{ end }}(ctx, q, query, scan{{ $.TypeName }}{{ if .Args }}, {{ .Args }}{{ end }})
 }
 {{ if .IsList }}
+{{- if .BatchArg }}
+// List{{ .Suffix }} 一次查 {{ .BatchArg }} 里的每一个值，只花一次往返。顺序不定，没有的行不在结果里；{{ .BatchArg }} 为空时不访问数据库。
+{{- end }}
 func (t {{ $.ReceiverName }}) List{{ .Suffix }}(ctx context.Context{{ if .Params }}, {{ .Params }}{{ end }}) []*{{ $.TypeName }} {
 	return t.{{ .Func }}(ctx, dbctx.ReaderFromCtx(ctx, DBName){{ if .Args }}, {{ .Args }}{{ end }})
 }

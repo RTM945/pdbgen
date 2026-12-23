@@ -18,10 +18,11 @@ type UserMemory struct {
 	text      string
 	embedding dbctx.Vector
 
-	loaded   bool   // 对应数据库里的一行：查出来的，或者 Insert 过的
-	deleted  bool   // 标记了删除，提交前 flush 成 DELETE：SetXxx 会 panic
-	detached bool   // 脱离了事务：SetXxx / Delete 会 panic
-	dirty    uint64 // 改过、还没落库的列，第 i 位对应 updateColumnsUserMemory[i]
+	self     *UserMemory // 指向自己，按值拷贝出来的副本对不上：SetXxx / Delete 会 panic
+	loaded   bool        // 对应数据库里的一行：查出来的，或者 Insert 过的
+	deleted  bool        // 标记了删除，提交前 flush 成 DELETE：SetXxx 会 panic
+	detached bool        // 脱离了事务：SetXxx / Delete 会 panic
+	dirty    uint64      // 改过、还没落库的列，第 i 位对应 updateColumnsUserMemory[i]
 }
 
 const (
@@ -39,7 +40,9 @@ var updateColumnsUserMemory = []string{
 const selectColumnsUserMemory = "\"id\", \"uid\", \"text\""
 
 func NewUserMemory() *UserMemory {
-	return &UserMemory{}
+	o := &UserMemory{}
+	o.self = o
+	return o
 }
 
 func (o *UserMemory) Id() int64 {
@@ -51,6 +54,9 @@ func (o *UserMemory) Uid() int64 {
 }
 
 func (o *UserMemory) SetUid(v int64) {
+	if o.self != o {
+		dbctx.PanicCopied(o)
+	}
 	if o.deleted {
 		dbctx.PanicDeleted(o)
 	}
@@ -68,6 +74,9 @@ func (o *UserMemory) Text() string {
 }
 
 func (o *UserMemory) SetText(v string) {
+	if o.self != o {
+		dbctx.PanicCopied(o)
+	}
 	if o.deleted {
 		dbctx.PanicDeleted(o)
 	}
@@ -83,6 +92,9 @@ func (o *UserMemory) SetText(v string) {
 // SetEmbedding 的 v 必须是 3 维，存的是它的副本。这一列只写不读：没有 getter，查询也不读它，
 // 比较（最近邻）写在手写的 SQL 里，参数用 dbctx.NewVector。
 func (o *UserMemory) SetEmbedding(v []float32) {
+	if o.self != o {
+		dbctx.PanicCopied(o)
+	}
 	if o.deleted {
 		dbctx.PanicDeleted(o)
 	}
@@ -97,6 +109,9 @@ func (o *UserMemory) SetEmbedding(v []float32) {
 
 // Delete 标记删除，提交前 flush 成 DELETE；同一事务里之后的查询都看不到这一行。
 func (o *UserMemory) Delete() {
+	if o.self != o {
+		dbctx.PanicCopied(o)
+	}
 	if o.detached {
 		dbctx.PanicDetached(o)
 	}
@@ -113,9 +128,16 @@ func (o *UserMemory) Identity() int64 { return o.id }
 
 func (o *UserMemory) IsDeleted() bool { return o.deleted }
 
-func (o *UserMemory) SnapshotState() dbctx.RecordState { return *o }
+func (o *UserMemory) SnapshotState() dbctx.RecordState {
+	s := *o
+	s.self = nil // 同一行的两个对象，快照要能直接比较
+	return s
+}
 
-func (o *UserMemory) RestoreState(s dbctx.RecordState) { *o = s.(UserMemory) }
+func (o *UserMemory) RestoreState(s dbctx.RecordState) {
+	*o = s.(UserMemory)
+	o.self = o
+}
 
 func (o *UserMemory) Detach() {
 	if o.loaded {
@@ -154,6 +176,10 @@ func scanUserMemory(s dbctx.Scanner) (*UserMemory, error) {
 	if err := s.Scan(&o.id, &o.uid, &o.text); err != nil {
 		return nil, err
 	}
+	if o.id == 0 {
+		return nil, dbctx.ErrZeroID
+	}
+	o.self = o
 	return o, nil
 }
 
@@ -256,6 +282,13 @@ func (s UserMemorySelectAndUid) OrderByUid() dbctx.Ordered[*UserMemory] {
 	return s.s.OrderBy("\"uid\"", dirtyUserMemoryUid)
 }
 
+// ListByIds 按一组主键查，按主键从小到大返回，只花一次往返。重复的主键只算一个，没有的、本事务里删除了的
+// 不在结果里。和 GetById 一样先查缓存，本事务里读过的行不再查库；全都读过、或者一个主键都没给时不访问数据库。
+func (t userMemory) ListByIds(ctx context.Context, ids []int64) []*UserMemory {
+	const query = "SELECT " + selectColumnsUserMemory + " FROM \"pdbgen_vector_test\".\"user_memory\" WHERE \"id\" = ANY($1)"
+	return dbctx.QueryByIDs(ctx, dbctx.ReaderFromCtx(ctx, DBName), "user_memory", query, scanUserMemory, ids)
+}
+
 // DeleteById 按主键标记删除，提交前 flush 成 DELETE；找不到返回 false。
 func (t userMemory) DeleteById(ctx context.Context, id int64) bool {
 	o := t.GetById(ctx, id)
@@ -272,22 +305,62 @@ func (t userMemory) GetAll(ctx context.Context) []*UserMemory {
 	return dbctx.QueryList(ctx, dbctx.ReaderFromCtx(ctx, DBName), selectAllUserMemory, scanUserMemory)
 }
 
-// Insert 插入一个 NewUserMemory() 创建的新对象，主键由数据库生成并回填。
-func (t userMemory) Insert(ctx context.Context, o *UserMemory) {
-	if o.loaded {
-		panic("pdbgen: user_memory: Insert only accepts a new object from NewUserMemory() that has not been inserted yet")
-	}
+const insertUserMemory = "INSERT INTO \"pdbgen_vector_test\".\"user_memory\" (\"uid\", \"text\", \"embedding\") VALUES ($1, $2, $3) RETURNING \"id\""
+
+// insertArgsUserMemory 是 insertUserMemory 的参数。
+func insertArgsUserMemory(o *UserMemory) []any {
 	if o.embedding == "" {
 		panic("pdbgen: user_memory: call SetEmbedding before Insert; a vector column has no default value")
 	}
-	tx := dbctx.SQLTxFromCtx(ctx, DBName)
-	dbctx.GetOrAddCachedRecord(ctx, o) // 主键还是 0：只登记快照，回滚时恢复成插入前的样子
-	const query = "INSERT INTO \"pdbgen_vector_test\".\"user_memory\" (\"uid\", \"text\", \"embedding\") VALUES ($1, $2, $3) RETURNING \"id\""
-	dbctx.InsertReturning(ctx, tx, query, &o.id,
+	return []any{
 		o.uid,
 		o.text,
 		o.embedding,
-	)
+	}
+}
+
+// Insert 插入一个 NewUserMemory() 创建的新对象，主键由数据库生成并回填。一次插几行用 InsertAll。
+func (t userMemory) Insert(ctx context.Context, o *UserMemory) {
+	if o.self != o {
+		dbctx.PanicCopied(o)
+	}
+	if o.loaded {
+		panic("pdbgen: user_memory: Insert only accepts a new object from NewUserMemory() that has not been inserted yet")
+	}
+	args := insertArgsUserMemory(o)
+	tx := dbctx.SQLTxFromCtx(ctx, DBName)
+	dbctx.GetOrAddCachedRecord(ctx, o) // 主键还是 0：只登记快照，回滚时恢复成插入前的样子
+	dbctx.InsertReturning(ctx, tx, insertUserMemory, &o.id, args...)
 	o.loaded, o.dirty = true, 0
 	dbctx.GetOrAddCachedRecord(ctx, o) // 主键回填后进身份表
+}
+
+// InsertAll 和按顺序逐个 Insert 一样，主键都回填，但只花一次往返；objs 为空时不访问数据库。
+// 有 nil、插入过的、重复的、按值拷贝的对象时 panic，一行都不插。有一行失败整个事务就失败。
+func (t userMemory) InsertAll(ctx context.Context, objs []*UserMemory) {
+	tx := dbctx.SQLTxFromCtx(ctx, DBName)
+	rows := make([][]any, len(objs))
+	seen := make(map[*UserMemory]bool, len(objs))
+	for i, o := range objs {
+		switch {
+		case o == nil:
+			dbctx.PanicNotNew("user_memory", i, "is nil")
+		case o.self != o:
+			dbctx.PanicCopied(o)
+		case o.loaded:
+			dbctx.PanicNotNew("user_memory", i, "has already been inserted")
+		case seen[o]:
+			dbctx.PanicNotNew("user_memory", i, "is listed twice")
+		}
+		seen[o] = true
+		rows[i] = insertArgsUserMemory(o)
+	}
+	for _, o := range objs {
+		dbctx.GetOrAddCachedRecord(ctx, o) // 同 Insert：先登记插入前的快照
+	}
+	for i, id := range dbctx.InsertAllReturning(ctx, tx, insertUserMemory, rows) {
+		o := objs[i]
+		o.id, o.loaded, o.dirty = id, true, 0
+		dbctx.GetOrAddCachedRecord(ctx, o) // 主键回填后进身份表
+	}
 }

@@ -22,10 +22,11 @@ type GMMail struct {
 	userCreatedAt int64
 	condition     string
 
-	loaded   bool   // 对应数据库里的一行：查出来的，或者 Insert 过的
-	deleted  bool   // 标记了删除，提交前 flush 成 DELETE：SetXxx 会 panic
-	detached bool   // 脱离了事务：SetXxx / Delete 会 panic
-	dirty    uint64 // 改过、还没落库的列，第 i 位对应 updateColumnsGMMail[i]
+	self     *GMMail // 指向自己，按值拷贝出来的副本对不上：SetXxx / Delete 会 panic
+	loaded   bool    // 对应数据库里的一行：查出来的，或者 Insert 过的
+	deleted  bool    // 标记了删除，提交前 flush 成 DELETE：SetXxx 会 panic
+	detached bool    // 脱离了事务：SetXxx / Delete 会 panic
+	dirty    uint64  // 改过、还没落库的列，第 i 位对应 updateColumnsGMMail[i]
 }
 
 const (
@@ -51,7 +52,9 @@ var updateColumnsGMMail = []string{
 const selectColumnsGMMail = "\"id\", \"params\", \"award_list\", \"start_at\", \"end_at\", \"channel\", \"user_created_at\", \"condition\""
 
 func NewGMMail() *GMMail {
-	return &GMMail{}
+	o := &GMMail{}
+	o.self = o
+	return o
 }
 
 func (o *GMMail) Id() int64 {
@@ -63,6 +66,9 @@ func (o *GMMail) Params() string {
 }
 
 func (o *GMMail) SetParams(v string) {
+	if o.self != o {
+		dbctx.PanicCopied(o)
+	}
 	if o.deleted {
 		dbctx.PanicDeleted(o)
 	}
@@ -80,6 +86,9 @@ func (o *GMMail) AwardList() string {
 }
 
 func (o *GMMail) SetAwardList(v string) {
+	if o.self != o {
+		dbctx.PanicCopied(o)
+	}
 	if o.deleted {
 		dbctx.PanicDeleted(o)
 	}
@@ -97,6 +106,9 @@ func (o *GMMail) StartAt() int64 {
 }
 
 func (o *GMMail) SetStartAt(v int64) {
+	if o.self != o {
+		dbctx.PanicCopied(o)
+	}
 	if o.deleted {
 		dbctx.PanicDeleted(o)
 	}
@@ -114,6 +126,9 @@ func (o *GMMail) EndAt() int64 {
 }
 
 func (o *GMMail) SetEndAt(v int64) {
+	if o.self != o {
+		dbctx.PanicCopied(o)
+	}
 	if o.deleted {
 		dbctx.PanicDeleted(o)
 	}
@@ -131,6 +146,9 @@ func (o *GMMail) Channel() string {
 }
 
 func (o *GMMail) SetChannel(v string) {
+	if o.self != o {
+		dbctx.PanicCopied(o)
+	}
 	if o.deleted {
 		dbctx.PanicDeleted(o)
 	}
@@ -148,6 +166,9 @@ func (o *GMMail) UserCreatedAt() int64 {
 }
 
 func (o *GMMail) SetUserCreatedAt(v int64) {
+	if o.self != o {
+		dbctx.PanicCopied(o)
+	}
 	if o.deleted {
 		dbctx.PanicDeleted(o)
 	}
@@ -165,6 +186,9 @@ func (o *GMMail) Condition() string {
 }
 
 func (o *GMMail) SetCondition(v string) {
+	if o.self != o {
+		dbctx.PanicCopied(o)
+	}
 	if o.deleted {
 		dbctx.PanicDeleted(o)
 	}
@@ -179,6 +203,9 @@ func (o *GMMail) SetCondition(v string) {
 
 // Delete 标记删除，提交前 flush 成 DELETE；同一事务里之后的查询都看不到这一行。
 func (o *GMMail) Delete() {
+	if o.self != o {
+		dbctx.PanicCopied(o)
+	}
 	if o.detached {
 		dbctx.PanicDetached(o)
 	}
@@ -195,9 +222,16 @@ func (o *GMMail) Identity() int64 { return o.id }
 
 func (o *GMMail) IsDeleted() bool { return o.deleted }
 
-func (o *GMMail) SnapshotState() dbctx.RecordState { return *o }
+func (o *GMMail) SnapshotState() dbctx.RecordState {
+	s := *o
+	s.self = nil // 同一行的两个对象，快照要能直接比较
+	return s
+}
 
-func (o *GMMail) RestoreState(s dbctx.RecordState) { *o = s.(GMMail) }
+func (o *GMMail) RestoreState(s dbctx.RecordState) {
+	*o = s.(GMMail)
+	o.self = o
+}
 
 func (o *GMMail) Detach() {
 	if o.loaded {
@@ -240,6 +274,10 @@ func scanGMMail(s dbctx.Scanner) (*GMMail, error) {
 	if err := s.Scan(&o.id, &o.params, &o.awardList, &o.startAt, &o.endAt, &o.channel, &o.userCreatedAt, &o.condition); err != nil {
 		return nil, err
 	}
+	if o.id == 0 {
+		return nil, dbctx.ErrZeroID
+	}
+	o.self = o
 	return o, nil
 }
 
@@ -303,6 +341,13 @@ func (s GMMailSelectAndId) OrderById() dbctx.Ordered[*GMMail] {
 	return s.s.OrderBy("\"id\"", 0)
 }
 
+// ListByIds 按一组主键查，按主键从小到大返回，只花一次往返。重复的主键只算一个，没有的、本事务里删除了的
+// 不在结果里。和 GetById 一样先查缓存，本事务里读过的行不再查库；全都读过、或者一个主键都没给时不访问数据库。
+func (t gMMail) ListByIds(ctx context.Context, ids []int64) []*GMMail {
+	const query = "SELECT " + selectColumnsGMMail + " FROM \"public\".\"user_gm_mail\" WHERE \"id\" = ANY($1)"
+	return dbctx.QueryByIDs(ctx, dbctx.ReaderFromCtx(ctx, DBName), "user_gm_mail", query, scanGMMail, ids)
+}
+
 // DeleteById 按主键标记删除，提交前 flush 成 DELETE；找不到返回 false。
 func (t gMMail) DeleteById(ctx context.Context, id int64) bool {
 	o := t.GetById(ctx, id)
@@ -319,15 +364,11 @@ func (t gMMail) GetAll(ctx context.Context) []*GMMail {
 	return dbctx.QueryList(ctx, dbctx.ReaderFromCtx(ctx, DBName), selectAllGMMail, scanGMMail)
 }
 
-// Insert 插入一个 NewGMMail() 创建的新对象，主键由数据库生成并回填。
-func (t gMMail) Insert(ctx context.Context, o *GMMail) {
-	if o.loaded {
-		panic("pdbgen: user_gm_mail: Insert only accepts a new object from NewGMMail() that has not been inserted yet")
-	}
-	tx := dbctx.SQLTxFromCtx(ctx, DBName)
-	dbctx.GetOrAddCachedRecord(ctx, o) // 主键还是 0：只登记快照，回滚时恢复成插入前的样子
-	const query = "INSERT INTO \"public\".\"user_gm_mail\" (\"params\", \"award_list\", \"start_at\", \"end_at\", \"channel\", \"user_created_at\", \"condition\") VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING \"id\""
-	dbctx.InsertReturning(ctx, tx, query, &o.id,
+const insertGMMail = "INSERT INTO \"public\".\"user_gm_mail\" (\"params\", \"award_list\", \"start_at\", \"end_at\", \"channel\", \"user_created_at\", \"condition\") VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING \"id\""
+
+// insertArgsGMMail 是 insertGMMail 的参数。
+func insertArgsGMMail(o *GMMail) []any {
+	return []any{
 		o.params,
 		o.awardList,
 		o.startAt,
@@ -335,7 +376,51 @@ func (t gMMail) Insert(ctx context.Context, o *GMMail) {
 		o.channel,
 		o.userCreatedAt,
 		o.condition,
-	)
+	}
+}
+
+// Insert 插入一个 NewGMMail() 创建的新对象，主键由数据库生成并回填。一次插几行用 InsertAll。
+func (t gMMail) Insert(ctx context.Context, o *GMMail) {
+	if o.self != o {
+		dbctx.PanicCopied(o)
+	}
+	if o.loaded {
+		panic("pdbgen: user_gm_mail: Insert only accepts a new object from NewGMMail() that has not been inserted yet")
+	}
+	args := insertArgsGMMail(o)
+	tx := dbctx.SQLTxFromCtx(ctx, DBName)
+	dbctx.GetOrAddCachedRecord(ctx, o) // 主键还是 0：只登记快照，回滚时恢复成插入前的样子
+	dbctx.InsertReturning(ctx, tx, insertGMMail, &o.id, args...)
 	o.loaded, o.dirty = true, 0
 	dbctx.GetOrAddCachedRecord(ctx, o) // 主键回填后进身份表
+}
+
+// InsertAll 和按顺序逐个 Insert 一样，主键都回填，但只花一次往返；objs 为空时不访问数据库。
+// 有 nil、插入过的、重复的、按值拷贝的对象时 panic，一行都不插。有一行失败整个事务就失败。
+func (t gMMail) InsertAll(ctx context.Context, objs []*GMMail) {
+	tx := dbctx.SQLTxFromCtx(ctx, DBName)
+	rows := make([][]any, len(objs))
+	seen := make(map[*GMMail]bool, len(objs))
+	for i, o := range objs {
+		switch {
+		case o == nil:
+			dbctx.PanicNotNew("user_gm_mail", i, "is nil")
+		case o.self != o:
+			dbctx.PanicCopied(o)
+		case o.loaded:
+			dbctx.PanicNotNew("user_gm_mail", i, "has already been inserted")
+		case seen[o]:
+			dbctx.PanicNotNew("user_gm_mail", i, "is listed twice")
+		}
+		seen[o] = true
+		rows[i] = insertArgsGMMail(o)
+	}
+	for _, o := range objs {
+		dbctx.GetOrAddCachedRecord(ctx, o) // 同 Insert：先登记插入前的快照
+	}
+	for i, id := range dbctx.InsertAllReturning(ctx, tx, insertGMMail, rows) {
+		o := objs[i]
+		o.id, o.loaded, o.dirty = id, true, 0
+		dbctx.GetOrAddCachedRecord(ctx, o) // 主键回填后进身份表
+	}
 }

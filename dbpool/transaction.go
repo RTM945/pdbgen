@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"runtime/debug"
-	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -21,8 +20,7 @@ type recordKey struct {
 // transaction 实现 dbctx.Transaction：一次 Procedure 的工作集。
 type transaction struct {
 	tx     dbctx.SQLTx
-	dbName string    // Config.Name
-	start  time.Time // Procedure 开始的时刻（等连接之前），Stats.ProcedureTime 从这里算
+	dbName string // Config.Name
 
 	// 持有的 bigint 咨询锁（ProcedureOptions.Lock）：声明了 lock 的表，只有这把锁保护的行可以改
 	lockKey int64
@@ -32,6 +30,7 @@ type transaction struct {
 	snapshots     map[dbctx.Flusher]snapshot  // 回滚时恢复成的样子
 	cachedRecords map[recordKey]dbctx.Flusher // 身份表：同一行在事务里只有一个对象
 	ended         bool                        // 事务已经结束，见 Ended
+	conflict      error                       // 遇到过的 ErrRowChanged：业务 recover 了它也不能提交
 
 	afterCommit   []func(context.Context)
 	afterRollback []func(context.Context)
@@ -68,7 +67,11 @@ func (t *transaction) AddCachedRecord(obj dbctx.Flusher) (dbctx.Flusher, error) 
 	if id := obj.Identity(); id != 0 {
 		key := recordKey{obj.TableName(), id}
 		if rec, ok := t.cachedRecords[key]; ok {
-			return rec, t.refresh(rec, obj)
+			err := t.refresh(rec, obj)
+			if err != nil {
+				t.conflict = err
+			}
+			return rec, err
 		}
 		t.cachedRecords[key] = obj
 	}
@@ -86,10 +89,20 @@ func (t *transaction) AddCachedRecord(obj dbctx.Flusher) (dbctx.Flusher, error) 
 
 // refresh 处理同一行又查出来一次：fresh 和 rec 上次读到的值不一样，说明中间有别的写者（READ COMMITTED 下
 // 每条语句都读最新提交的值）或者本事务手写的 SQL 改过它。rec 没改过就换成新值；改过就返回 ErrRowChanged：
-// 它的修改是按旧值算的，写回去会盖掉别人的。本事务插入的行别人看不到，标记了删除的行反正要删，都不用管。
+// 它的修改是按旧值算的，写回去会盖掉别人的。标记了删除的行反正要删，不用管。
+//
+// 本事务插入的行别人看不到，和内存里不一样只会是触发器、手写 SQL 改的：没改过就换成库里的值，
+// 改过的不比较（没有留插入时的值）。回滚时仍然恢复成插入前的样子，所以不换快照。
 func (t *transaction) refresh(rec, fresh dbctx.Flusher) error {
 	state := fresh.SnapshotState()
-	if old := t.snapshots[rec]; old.inserted || rec.IsDeleted() || old.state == state {
+	old := t.snapshots[rec]
+	if rec.IsDeleted() || old.state == state {
+		return nil
+	}
+	if old.inserted {
+		if rec.DirtyColumns() == 0 {
+			rec.RestoreState(state)
+		}
 		return nil
 	}
 	if rec.DirtyColumns() != 0 {

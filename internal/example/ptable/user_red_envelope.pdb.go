@@ -20,11 +20,12 @@ type RedEnvelope struct {
 	todayCount    int32
 	total         int32
 
-	loaded   bool   // 对应数据库里的一行：查出来的，或者 Insert 过的
-	deleted  bool   // 标记了删除，提交前 flush 成 DELETE：SetXxx 会 panic
-	detached bool   // 脱离了事务：SetXxx / Delete 会 panic
-	foreign  bool   // 当前事务没有持有保护这一行的锁（uid 的值）：SetXxx / Delete 会 panic
-	dirty    uint64 // 改过、还没落库的列，第 i 位对应 updateColumnsRedEnvelope[i]
+	self     *RedEnvelope // 指向自己，按值拷贝出来的副本对不上：SetXxx / Delete 会 panic
+	loaded   bool         // 对应数据库里的一行：查出来的，或者 Insert 过的
+	deleted  bool         // 标记了删除，提交前 flush 成 DELETE：SetXxx 会 panic
+	detached bool         // 脱离了事务：SetXxx / Delete 会 panic
+	foreign  bool         // 当前事务没有持有保护这一行的锁（uid 的值）：SetXxx / Delete 会 panic
+	dirty    uint64       // 改过、还没落库的列，第 i 位对应 updateColumnsRedEnvelope[i]
 }
 
 // RedEnvelope 的每一行由 key 等于 uid 的 bigint 咨询锁保护（pdb.xml 的 lock），修改要持有它。
@@ -49,7 +50,9 @@ var updateColumnsRedEnvelope = []string{
 const selectColumnsRedEnvelope = "\"id\", \"uid\", \"act_id\", \"last_refresh_at\", \"today_count\", \"total\""
 
 func NewRedEnvelope() *RedEnvelope {
-	return &RedEnvelope{}
+	o := &RedEnvelope{}
+	o.self = o
+	return o
 }
 
 func (o *RedEnvelope) Id() int64 {
@@ -61,6 +64,9 @@ func (o *RedEnvelope) Uid() int64 {
 }
 
 func (o *RedEnvelope) SetUid(v int64) {
+	if o.self != o {
+		dbctx.PanicCopied(o)
+	}
 	if o.deleted {
 		dbctx.PanicDeleted(o)
 	}
@@ -81,6 +87,9 @@ func (o *RedEnvelope) ActId() int32 {
 }
 
 func (o *RedEnvelope) SetActId(v int32) {
+	if o.self != o {
+		dbctx.PanicCopied(o)
+	}
 	if o.deleted {
 		dbctx.PanicDeleted(o)
 	}
@@ -101,6 +110,9 @@ func (o *RedEnvelope) LastRefreshAt() int64 {
 }
 
 func (o *RedEnvelope) SetLastRefreshAt(v int64) {
+	if o.self != o {
+		dbctx.PanicCopied(o)
+	}
 	if o.deleted {
 		dbctx.PanicDeleted(o)
 	}
@@ -121,6 +133,9 @@ func (o *RedEnvelope) TodayCount() int32 {
 }
 
 func (o *RedEnvelope) SetTodayCount(v int32) {
+	if o.self != o {
+		dbctx.PanicCopied(o)
+	}
 	if o.deleted {
 		dbctx.PanicDeleted(o)
 	}
@@ -141,6 +156,9 @@ func (o *RedEnvelope) Total() int32 {
 }
 
 func (o *RedEnvelope) SetTotal(v int32) {
+	if o.self != o {
+		dbctx.PanicCopied(o)
+	}
 	if o.deleted {
 		dbctx.PanicDeleted(o)
 	}
@@ -158,6 +176,9 @@ func (o *RedEnvelope) SetTotal(v int32) {
 
 // Delete 标记删除，提交前 flush 成 DELETE；同一事务里之后的查询都看不到这一行。
 func (o *RedEnvelope) Delete() {
+	if o.self != o {
+		dbctx.PanicCopied(o)
+	}
 	if o.detached {
 		dbctx.PanicDetached(o)
 	}
@@ -177,9 +198,16 @@ func (o *RedEnvelope) Identity() int64 { return o.id }
 
 func (o *RedEnvelope) IsDeleted() bool { return o.deleted }
 
-func (o *RedEnvelope) SnapshotState() dbctx.RecordState { return *o }
+func (o *RedEnvelope) SnapshotState() dbctx.RecordState {
+	s := *o
+	s.self = nil // 同一行的两个对象，快照要能直接比较
+	return s
+}
 
-func (o *RedEnvelope) RestoreState(s dbctx.RecordState) { *o = s.(RedEnvelope) }
+func (o *RedEnvelope) RestoreState(s dbctx.RecordState) {
+	*o = s.(RedEnvelope)
+	o.self = o
+}
 
 func (o *RedEnvelope) Detach() {
 	if o.loaded {
@@ -226,6 +254,10 @@ func scanRedEnvelope(s dbctx.Scanner) (*RedEnvelope, error) {
 	if err := s.Scan(&o.id, &o.uid, &o.actId, &o.lastRefreshAt, &o.todayCount, &o.total); err != nil {
 		return nil, err
 	}
+	if o.id == 0 {
+		return nil, dbctx.ErrZeroID
+	}
+	o.self = o
 	return o, nil
 }
 
@@ -367,6 +399,13 @@ func (s RedEnvelopeSelectByUidAndActId) OrderByActId() dbctx.Ordered[*RedEnvelop
 	return s.s.OrderBy("\"act_id\"", dirtyRedEnvelopeActId)
 }
 
+// ListByIds 按一组主键查，按主键从小到大返回，只花一次往返。重复的主键只算一个，没有的、本事务里删除了的
+// 不在结果里。和 GetById 一样先查缓存，本事务里读过的行不再查库；全都读过、或者一个主键都没给时不访问数据库。
+func (t redEnvelope) ListByIds(ctx context.Context, ids []int64) []*RedEnvelope {
+	const query = "SELECT " + selectColumnsRedEnvelope + " FROM \"public\".\"user_red_envelope\" WHERE \"id\" = ANY($1)"
+	return dbctx.QueryByIDs(ctx, dbctx.ReaderFromCtx(ctx, DBName), "user_red_envelope", query, scanRedEnvelope, ids)
+}
+
 // DeleteById 按主键标记删除，提交前 flush 成 DELETE；找不到返回 false。
 func (t redEnvelope) DeleteById(ctx context.Context, id int64) bool {
 	o := t.GetById(ctx, id)
@@ -383,21 +422,61 @@ func (t redEnvelope) GetAll(ctx context.Context) []*RedEnvelope {
 	return dbctx.QueryList(ctx, dbctx.ReaderFromCtx(ctx, DBName), selectAllRedEnvelope, scanRedEnvelope)
 }
 
-// Insert 插入一个 NewRedEnvelope() 创建的新对象，主键由数据库生成并回填。
-func (t redEnvelope) Insert(ctx context.Context, o *RedEnvelope) {
-	if o.loaded {
-		panic("pdbgen: user_red_envelope: Insert only accepts a new object from NewRedEnvelope() that has not been inserted yet")
-	}
-	tx := dbctx.SQLTxFromCtx(ctx, DBName)
-	dbctx.GetOrAddCachedRecord(ctx, o) // 主键还是 0：只登记快照，回滚时恢复成插入前的样子
-	const query = "INSERT INTO \"public\".\"user_red_envelope\" (\"uid\", \"act_id\", \"last_refresh_at\", \"today_count\", \"total\") VALUES ($1, $2, $3, $4, $5) RETURNING \"id\""
-	dbctx.InsertReturning(ctx, tx, query, &o.id,
+const insertRedEnvelope = "INSERT INTO \"public\".\"user_red_envelope\" (\"uid\", \"act_id\", \"last_refresh_at\", \"today_count\", \"total\") VALUES ($1, $2, $3, $4, $5) RETURNING \"id\""
+
+// insertArgsRedEnvelope 是 insertRedEnvelope 的参数。
+func insertArgsRedEnvelope(o *RedEnvelope) []any {
+	return []any{
 		o.uid,
 		o.actId,
 		o.lastRefreshAt,
 		o.todayCount,
 		o.total,
-	)
+	}
+}
+
+// Insert 插入一个 NewRedEnvelope() 创建的新对象，主键由数据库生成并回填。一次插几行用 InsertAll。
+func (t redEnvelope) Insert(ctx context.Context, o *RedEnvelope) {
+	if o.self != o {
+		dbctx.PanicCopied(o)
+	}
+	if o.loaded {
+		panic("pdbgen: user_red_envelope: Insert only accepts a new object from NewRedEnvelope() that has not been inserted yet")
+	}
+	args := insertArgsRedEnvelope(o)
+	tx := dbctx.SQLTxFromCtx(ctx, DBName)
+	dbctx.GetOrAddCachedRecord(ctx, o) // 主键还是 0：只登记快照，回滚时恢复成插入前的样子
+	dbctx.InsertReturning(ctx, tx, insertRedEnvelope, &o.id, args...)
 	o.loaded, o.dirty = true, 0
 	dbctx.GetOrAddCachedRecord(ctx, o) // 主键回填后进身份表
+}
+
+// InsertAll 和按顺序逐个 Insert 一样，主键都回填，但只花一次往返；objs 为空时不访问数据库。
+// 有 nil、插入过的、重复的、按值拷贝的对象时 panic，一行都不插。有一行失败整个事务就失败。
+func (t redEnvelope) InsertAll(ctx context.Context, objs []*RedEnvelope) {
+	tx := dbctx.SQLTxFromCtx(ctx, DBName)
+	rows := make([][]any, len(objs))
+	seen := make(map[*RedEnvelope]bool, len(objs))
+	for i, o := range objs {
+		switch {
+		case o == nil:
+			dbctx.PanicNotNew("user_red_envelope", i, "is nil")
+		case o.self != o:
+			dbctx.PanicCopied(o)
+		case o.loaded:
+			dbctx.PanicNotNew("user_red_envelope", i, "has already been inserted")
+		case seen[o]:
+			dbctx.PanicNotNew("user_red_envelope", i, "is listed twice")
+		}
+		seen[o] = true
+		rows[i] = insertArgsRedEnvelope(o)
+	}
+	for _, o := range objs {
+		dbctx.GetOrAddCachedRecord(ctx, o) // 同 Insert：先登记插入前的快照
+	}
+	for i, id := range dbctx.InsertAllReturning(ctx, tx, insertRedEnvelope, rows) {
+		o := objs[i]
+		o.id, o.loaded, o.dirty = id, true, 0
+		dbctx.GetOrAddCachedRecord(ctx, o) // 主键回填后进身份表
+	}
 }

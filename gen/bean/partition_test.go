@@ -85,3 +85,11 @@ func TestGeneratePartitionedTableRejects(t *testing.T) {
 		})
 	}
 }
+
+// TestPartitionedTableRejectsBatch 分区表的查询还要带分区列的范围，不支持 batch。
+func TestPartitionedTableRejectsBatch(t *testing.T) {
+	schema := parseSchema(t, partitionXML("", `<index variable="seq" batch="true"/>`))
+	if _, err := generateAll(schema); err == nil || !strings.Contains(err.Error(), "or a partitioned table") {
+		t.Fatalf("应该报错，实际 %v", err)
+	}
+}

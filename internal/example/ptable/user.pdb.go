@@ -19,6 +19,7 @@ type User struct {
 	createdAt   int64
 	token       string
 
+	self     *User  // 指向自己，按值拷贝出来的副本对不上：SetXxx / Delete 会 panic
 	loaded   bool   // 对应数据库里的一行：查出来的，或者 Insert 过的
 	deleted  bool   // 标记了删除，提交前 flush 成 DELETE：SetXxx 会 panic
 	detached bool   // 脱离了事务：SetXxx / Delete 会 panic
@@ -46,7 +47,9 @@ var updateColumnsUser = []string{
 const selectColumnsUser = "\"id\", \"name\", \"last_login_at\", \"created_at\", \"token\""
 
 func NewUser() *User {
-	return &User{}
+	o := &User{}
+	o.self = o
+	return o
 }
 
 func (o *User) Id() int64 {
@@ -58,6 +61,9 @@ func (o *User) Name() string {
 }
 
 func (o *User) SetName(v string) {
+	if o.self != o {
+		dbctx.PanicCopied(o)
+	}
 	if o.deleted {
 		dbctx.PanicDeleted(o)
 	}
@@ -78,6 +84,9 @@ func (o *User) LastLoginAt() int64 {
 }
 
 func (o *User) SetLastLoginAt(v int64) {
+	if o.self != o {
+		dbctx.PanicCopied(o)
+	}
 	if o.deleted {
 		dbctx.PanicDeleted(o)
 	}
@@ -98,6 +107,9 @@ func (o *User) CreatedAt() int64 {
 }
 
 func (o *User) SetCreatedAt(v int64) {
+	if o.self != o {
+		dbctx.PanicCopied(o)
+	}
 	if o.deleted {
 		dbctx.PanicDeleted(o)
 	}
@@ -118,6 +130,9 @@ func (o *User) Token() string {
 }
 
 func (o *User) SetToken(v string) {
+	if o.self != o {
+		dbctx.PanicCopied(o)
+	}
 	if o.deleted {
 		dbctx.PanicDeleted(o)
 	}
@@ -135,6 +150,9 @@ func (o *User) SetToken(v string) {
 
 // Delete 标记删除，提交前 flush 成 DELETE；同一事务里之后的查询都看不到这一行。
 func (o *User) Delete() {
+	if o.self != o {
+		dbctx.PanicCopied(o)
+	}
 	if o.detached {
 		dbctx.PanicDetached(o)
 	}
@@ -154,9 +172,16 @@ func (o *User) Identity() int64 { return o.id }
 
 func (o *User) IsDeleted() bool { return o.deleted }
 
-func (o *User) SnapshotState() dbctx.RecordState { return *o }
+func (o *User) SnapshotState() dbctx.RecordState {
+	s := *o
+	s.self = nil // 同一行的两个对象，快照要能直接比较
+	return s
+}
 
-func (o *User) RestoreState(s dbctx.RecordState) { *o = s.(User) }
+func (o *User) RestoreState(s dbctx.RecordState) {
+	*o = s.(User)
+	o.self = o
+}
 
 func (o *User) Detach() {
 	if o.loaded {
@@ -202,6 +227,10 @@ func scanUser(s dbctx.Scanner) (*User, error) {
 	if err := s.Scan(&o.id, &o.name, &o.lastLoginAt, &o.createdAt, &o.token); err != nil {
 		return nil, err
 	}
+	if o.id == 0 {
+		return nil, dbctx.ErrZeroID
+	}
+	o.self = o
 	return o, nil
 }
 
@@ -265,6 +294,13 @@ func (s UserSelectAndId) OrderById() dbctx.Ordered[*User] {
 	return s.s.OrderBy("\"id\"", 0)
 }
 
+// ListByIds 按一组主键查，按主键从小到大返回，只花一次往返。重复的主键只算一个，没有的、本事务里删除了的
+// 不在结果里。和 GetById 一样先查缓存，本事务里读过的行不再查库；全都读过、或者一个主键都没给时不访问数据库。
+func (t user) ListByIds(ctx context.Context, ids []int64) []*User {
+	const query = "SELECT " + selectColumnsUser + " FROM \"public\".\"user\" WHERE \"id\" = ANY($1)"
+	return dbctx.QueryByIDs(ctx, dbctx.ReaderFromCtx(ctx, DBName), "user", query, scanUser, ids)
+}
+
 // DeleteById 按主键标记删除，提交前 flush 成 DELETE；找不到返回 false。
 func (t user) DeleteById(ctx context.Context, id int64) bool {
 	o := t.GetById(ctx, id)
@@ -281,20 +317,60 @@ func (t user) GetAll(ctx context.Context) []*User {
 	return dbctx.QueryList(ctx, dbctx.ReaderFromCtx(ctx, DBName), selectAllUser, scanUser)
 }
 
-// Insert 插入一个 NewUser() 创建的新对象，主键由数据库生成并回填。
-func (t user) Insert(ctx context.Context, o *User) {
-	if o.loaded {
-		panic("pdbgen: user: Insert only accepts a new object from NewUser() that has not been inserted yet")
-	}
-	tx := dbctx.SQLTxFromCtx(ctx, DBName)
-	dbctx.GetOrAddCachedRecord(ctx, o) // 主键还是 0：只登记快照，回滚时恢复成插入前的样子
-	const query = "INSERT INTO \"public\".\"user\" (\"name\", \"last_login_at\", \"created_at\", \"token\") VALUES ($1, $2, $3, $4) RETURNING \"id\""
-	dbctx.InsertReturning(ctx, tx, query, &o.id,
+const insertUser = "INSERT INTO \"public\".\"user\" (\"name\", \"last_login_at\", \"created_at\", \"token\") VALUES ($1, $2, $3, $4) RETURNING \"id\""
+
+// insertArgsUser 是 insertUser 的参数。
+func insertArgsUser(o *User) []any {
+	return []any{
 		o.name,
 		o.lastLoginAt,
 		o.createdAt,
 		o.token,
-	)
+	}
+}
+
+// Insert 插入一个 NewUser() 创建的新对象，主键由数据库生成并回填。一次插几行用 InsertAll。
+func (t user) Insert(ctx context.Context, o *User) {
+	if o.self != o {
+		dbctx.PanicCopied(o)
+	}
+	if o.loaded {
+		panic("pdbgen: user: Insert only accepts a new object from NewUser() that has not been inserted yet")
+	}
+	args := insertArgsUser(o)
+	tx := dbctx.SQLTxFromCtx(ctx, DBName)
+	dbctx.GetOrAddCachedRecord(ctx, o) // 主键还是 0：只登记快照，回滚时恢复成插入前的样子
+	dbctx.InsertReturning(ctx, tx, insertUser, &o.id, args...)
 	o.loaded, o.dirty = true, 0
 	dbctx.GetOrAddCachedRecord(ctx, o) // 主键回填后进身份表
+}
+
+// InsertAll 和按顺序逐个 Insert 一样，主键都回填，但只花一次往返；objs 为空时不访问数据库。
+// 有 nil、插入过的、重复的、按值拷贝的对象时 panic，一行都不插。有一行失败整个事务就失败。
+func (t user) InsertAll(ctx context.Context, objs []*User) {
+	tx := dbctx.SQLTxFromCtx(ctx, DBName)
+	rows := make([][]any, len(objs))
+	seen := make(map[*User]bool, len(objs))
+	for i, o := range objs {
+		switch {
+		case o == nil:
+			dbctx.PanicNotNew("user", i, "is nil")
+		case o.self != o:
+			dbctx.PanicCopied(o)
+		case o.loaded:
+			dbctx.PanicNotNew("user", i, "has already been inserted")
+		case seen[o]:
+			dbctx.PanicNotNew("user", i, "is listed twice")
+		}
+		seen[o] = true
+		rows[i] = insertArgsUser(o)
+	}
+	for _, o := range objs {
+		dbctx.GetOrAddCachedRecord(ctx, o) // 同 Insert：先登记插入前的快照
+	}
+	for i, id := range dbctx.InsertAllReturning(ctx, tx, insertUser, rows) {
+		o := objs[i]
+		o.id, o.loaded, o.dirty = id, true, 0
+		dbctx.GetOrAddCachedRecord(ctx, o) // 主键回填后进身份表
+	}
 }

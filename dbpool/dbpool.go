@@ -87,7 +87,8 @@ type Config struct {
 	ShowSQL bool
 
 	// SlowSQL 大于 0 时，执行时间达到它的语句记一条 Warn，失败的语句记一条 Error，不需要打开 ShowSQL。
-	// 没打开 ShowSQL 时只记 SQL 模板（$1），不带参数。
+	// 没打开 ShowSQL 时只记 SQL 模板（$1），不带参数。耗时达到它的 Procedure / Query 也各记一条 Warn，
+	// 带上和数据库交互的次数：每条都不慢、只是次数太多的，要看这一条。
 	SlowSQL time.Duration
 }
 
@@ -162,6 +163,7 @@ type DB struct {
 	beginSQL      string        // BEGIN 加上 SET LOCAL，见 buildBeginSQL
 	budget        time.Duration // Config.TransactionTimeout
 	commitTimeout time.Duration
+	slow          time.Duration // Config.SlowSQL
 	stats         procedureCounters
 }
 
@@ -180,6 +182,7 @@ func New(ctx context.Context, cfg Config) (*DB, error) {
 		beginSQL:      buildBeginSQL(cfg.StatementTimeout, cfg.IdleInTransactionSessionTimeout, cfg.LockTimeout, cfg.ServerTransactionTimeout),
 		budget:        cfg.TransactionTimeout,
 		commitTimeout: cfg.CommitTimeout,
+		slow:          cfg.SlowSQL,
 	}
 	if d.commitTimeout <= 0 {
 		d.commitTimeout = defaultCommitTimeout
@@ -275,7 +278,10 @@ func (d *DB) Query(ctx context.Context, fn func(context.Context) error) (err err
 		ctx, cancel = context.WithTimeoutCause(ctx, d.budget, ErrTimeout)
 		defer cancel()
 	}
+	start, pool := time.Now(), &countedPool{pool: d.pool}
 	defer func() {
+		calls := int(pool.calls.Load())
+		d.logSlow(ctx, "slow query callback", time.Since(start), calls, calls)
 		if r := recover(); r != nil {
 			aerr := dbctx.AbortError(r)
 			if aerr == nil {
@@ -289,7 +295,7 @@ func (d *DB) Query(ctx context.Context, fn func(context.Context) error) (err err
 			err = fmt.Errorf("%w: %w", ErrTimeout, err)
 		}
 	}()
-	return fn(dbctx.WithQuerier(ctx, d.name, d.pool))
+	return fn(dbctx.WithQuerier(ctx, d.name, pool))
 }
 
 // overBudget 报告 err 是不是这次 Procedure / Query 自己的预算到期造成的，
@@ -307,8 +313,18 @@ type Stats struct {
 	// 不管什么结果都记一次，所以它的 Count 等于 Procedures 各项之和。
 	ProcedureTime Histogram
 
-	// LockTime 是拿咨询锁那条语句的耗时（一次往返加上等锁），拿到、没拿到都记；不加锁的 Procedure 不记。
+	// LockTime 是加锁的 Procedure 发出 BEGIN 和拿锁的语句、等到结果的耗时（一次往返加上等锁），
+	// 拿到、没拿到都记；不加锁的 Procedure 不记。
 	LockTime Histogram
+
+	// DBCalls 是所有 Procedure 和数据库逻辑交互的次数：发一次、等一次结果算一次。一条语句是一次，一个 Batch
+	// 不管几条也是一次；BEGIN（带着加锁）、COMMIT、ROLLBACK 各算一次。通常等于网络往返次数，但有两样不算在内：
+	// 连接空闲超过 1 秒时 pgxpool 借出前的一次 ping，和大结果、大 Batch 分成的多个包。
+	//
+	// Statements 是其中业务的 SQL 条数，不含事务控制和加锁。两个都除以 ProcedureTime.Count 是每次的平均数：
+	// 都很大，说明在循环里逐条查、逐条插；DBCalls 小、Statements 大，说明已经合并成 Batch 了。
+	DBCalls    uint64
+	Statements uint64
 
 	// HookTime 是提交后（或回滚后）执行全部钩子的耗时，没有注册钩子的 Procedure 不记。调用方实际等的时间是
 	// ProcedureTime 加上它。HookPanics 是 panic 的钩子个数（详情在日志里）。
@@ -331,7 +347,7 @@ type ProcedureStats struct {
 
 // procedureCounters 由执行 Procedure 的各个 goroutine 不加锁地累加、ReadStats 读取，所以是 atomic。
 type procedureCounters struct {
-	committed, busy, timedOut, failed, panicked, unknown, hookPanics atomic.Uint64
+	committed, busy, timedOut, failed, panicked, unknown, hookPanics, dbCalls, statements atomic.Uint64
 
 	procedureTime, lockTime, hookTime histogram
 }
@@ -358,6 +374,8 @@ func (d *DB) Stats() Stats {
 		},
 		ProcedureTime: d.stats.procedureTime.snapshot(),
 		LockTime:      d.stats.lockTime.snapshot(),
+		DBCalls:       d.stats.dbCalls.Load(),
+		Statements:    d.stats.statements.Load(),
 		HookTime:      d.stats.hookTime.snapshot(),
 		HookPanics:    d.stats.hookPanics.Load(),
 
