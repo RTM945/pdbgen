@@ -11,6 +11,8 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+
+	"pdbgen/dbctx"
 )
 
 // SetLogger 换掉 pdbgen 日志（SQL 日志、钩子 panic）的落点，不设就用 slog.Default()。
@@ -160,6 +162,13 @@ func sqlLiteral(v any) string {
 		return "NULL"
 	case string:
 		return "'" + strings.ReplaceAll(x, "'", "''") + "'"
+	case dbctx.Vector:
+		// 一条向量上千个数，只写开头和维数，这样的语句不能直接粘去 psql 跑
+		head := string(x[:min(len(x), 32)])
+		if len(head) < len(x) {
+			head += fmt.Sprintf("... %d dims]", strings.Count(string(x), ",")+1)
+		}
+		return "'" + head + "'"
 	default:
 		return fmt.Sprint(x)
 	}

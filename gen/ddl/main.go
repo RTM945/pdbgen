@@ -416,7 +416,13 @@ ORDER BY t.table_name
 SELECT
 	table_name,
 	column_name,
-	data_type,
+	-- pgvector 的列 data_type 是 USER-DEFINED，维数在 atttypmod 里（没写维数是 -1）
+	CASE WHEN udt_name = 'vector' THEN (
+		SELECT 'vector(' || a.atttypmod || ')'
+		FROM pg_attribute a
+		WHERE a.attrelid = format('%I.%I', table_schema, table_name)::regclass
+		  AND a.attname = column_name
+	) ELSE data_type END,
 	is_nullable,
 	is_identity
 FROM information_schema.columns
@@ -633,6 +639,9 @@ func generateMissingTableDDL(b *strings.Builder, schema *readxml.Schema, table r
 			v.Name == table.PrimaryKey.Variable &&
 			table.PrimaryKey.AutoIncrement {
 			// 自增主键由 IDENTITY 负责生成，不设置 DEFAULT
+			defaultValue = ""
+		}
+		if defaultValue == "" {
 			fmt.Fprintf(
 				b,
 				"\t%s %s NOT NULL",
@@ -870,6 +879,11 @@ func generateAlterDDL(b *strings.Builder, schema *readxml.Schema, table readxml.
 				return err
 			}
 
+			if defaultValue == "" {
+				return fmt.Errorf("%stable %s column %s: cannot add a %s column to an existing table because it has no default value; add it and fill it by hand, then run genddl again",
+					at(schema, variable.Line), table.Name, columnName, columnType)
+			}
+
 			addColumns = append(
 				addColumns,
 				fmt.Sprintf(
@@ -1033,6 +1047,9 @@ func sqlType(goType string) (columnType string, defaultValue string, err error) 
 		return "DOUBLE PRECISION", "0", nil
 
 	default:
+		if _, ok := readxml.VectorDims(goType); ok {
+			return goType, "", nil // pgvector 的类型，没有合理的默认值
+		}
 		return "", "", fmt.Errorf("unsupported Go type %q", goType)
 	}
 }

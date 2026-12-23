@@ -105,6 +105,7 @@ type field struct {
 	Column       string // 已加引号、已转义成 Go 字符串内容的列名：\"act_id\"
 	GoType       string
 	IsPrimaryKey bool
+	Dims         int // vector(N) 列的维数，其他列是 0
 }
 
 // queryMethod 是按主键或索引生成的一组查询方法。
@@ -162,6 +163,7 @@ type tableGen struct {
 	SQLTable      string // SQL 里的表名，带 schema、已加引号、已转义：\"public\".\"user_mail\"
 
 	Fields       []field
+	ReadFields   []field // 查询读出来的列：向量列只写不读
 	UpdateFields []field // 除主键外的列，与 dirty 位一一对应
 	PK           field
 	PKColumns    []string // 主键的各列，已加引号
@@ -263,10 +265,13 @@ func checkVariable(v readxml.Variable) string {
 		return fmt.Sprintf("column name %q must be a Go identifier that starts with a lowercase letter", v.Name)
 	case reservedNames[v.Name] || reservedMethods[readxml.PascalCase(v.Name)]:
 		return fmt.Sprintf("column name %q is used inside the generated code; use another name", v.Name)
-	case !supportedTypes[v.Type]:
-		return fmt.Sprintf("column %q has unsupported type %q", v.Name, v.Type)
+	case supportedTypes[v.Type]:
+		return ""
 	}
-	return ""
+	if _, ok := readxml.VectorDims(v.Type); ok {
+		return ""
+	}
+	return fmt.Sprintf("column %q has unsupported type %q (supported: int64, int32, int16, int8, string, bool, float32, float64, vector(N) with N from 1 to 16000)", v.Name, v.Type)
 }
 
 // validTableName 报告表名是不是小写字母开头的 snake_case：它同时是 SQL 表名、Go 文件名和 Go 名字的一部分，
@@ -367,6 +372,14 @@ func buildTableGen(schema *readxml.Schema, table readxml.Table) (tableGen, error
 			GoType:       v.Type,
 			IsPrimaryKey: table.Partition == nil && v.Name == pk.Variable,
 		}
+		if dims, ok := readxml.VectorDims(v.Type); ok {
+			f.GoType, f.Dims = "dbctx.Vector", dims
+			if table.Partition != nil {
+				fail(v.Line, "column %q: vector columns are not supported in partitioned tables", v.Name)
+			}
+		} else {
+			gen.ReadFields = append(gen.ReadFields, f)
+		}
 		fields[v.Name] = f
 		gen.Fields = append(gen.Fields, f)
 		if f.IsPrimaryKey {
@@ -428,7 +441,7 @@ func buildTableGen(schema *readxml.Schema, table readxml.Table) (tableGen, error
 	}
 
 	var cols, insertCols, insertValues []string
-	for _, f := range gen.Fields {
+	for _, f := range gen.ReadFields {
 		cols = append(cols, f.Column)
 	}
 	for i, f := range gen.UpdateFields {
@@ -503,6 +516,9 @@ func buildTableGen(schema *readxml.Schema, table readxml.Table) (tableGen, error
 				ok = false
 			case used[name]:
 				fail(index.Line, "index (%s): duplicate column %q", key, name)
+				ok = false
+			case f.Dims > 0:
+				fail(index.Line, "index (%s): vector column %q cannot be in an index", key, name)
 				ok = false
 			}
 			used[name] = true

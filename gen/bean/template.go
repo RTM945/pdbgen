@@ -65,11 +65,17 @@ func (o *{{ .TypeName }}) {{ .PK.MethodName }}() int64 {
 	return o.{{ .PK.Name }}
 }
 {{ range .UpdateFields }}
+{{- if .Dims }}
+// Set{{ .MethodName }} 的 v 必须是 {{ .Dims }} 维，存的是它的副本。这一列只写不读：没有 getter，查询也不读它，
+// 比较（最近邻）写在手写的 SQL 里，参数用 dbctx.NewVector。
+func (o *{{ $.TypeName }}) Set{{ .MethodName }}(v []float32) {
+{{- else }}
 func (o *{{ $.TypeName }}) {{ .MethodName }}() {{ .GoType }} {
 	return o.{{ .Name }}
 }
 
 func (o *{{ $.TypeName }}) Set{{ .MethodName }}(v {{ .GoType }}) {
+{{- end }}
 	if o.detached {
 		dbctx.PanicDetached(o)
 	}
@@ -78,7 +84,11 @@ func (o *{{ $.TypeName }}) Set{{ .MethodName }}(v {{ .GoType }}) {
 		dbctx.PanicForeign(o)
 	}
 {{- end }}
+{{- if .Dims }}
+	if v := dbctx.ColumnVector("{{ $.TableName }}", {{ .Column | printf "\"%s\"" }}, {{ .Dims }}, v); o.{{ .Name }} != v {
+{{- else }}
 	if o.{{ .Name }} != v {
+{{- end }}
 		o.{{ .Name }} = v
 		o.dirty |= dirty{{ $.TypeName }}{{ .MethodName }}
 	}
@@ -157,7 +167,7 @@ func (o *{{ .TypeName }}) FlushDone() {
 
 func scan{{ .TypeName }}(s dbctx.Scanner) (*{{ .TypeName }}, error) {
 	o := &{{ .TypeName }}{loaded: true}
-	if err := s.Scan({{ range $i, $f := .Fields }}{{ if $i }}, {{ end }}&o.{{ $f.Name }}{{ end }}); err != nil {
+	if err := s.Scan({{ range $i, $f := .ReadFields }}{{ if $i }}, {{ end }}&o.{{ $f.Name }}{{ end }}); err != nil {
 		return nil, err
 	}
 	return o, nil
@@ -185,6 +195,11 @@ func (t {{ .ReceiverName }}) Insert(ctx context.Context, o *{{ .TypeName }}) {
 	if o.loaded {
 		panic("pdbgen: {{ .TableName }}: Insert only accepts a new object from New{{ .TypeName }}() that has not been inserted yet")
 	}
+{{- range .UpdateFields }}{{ if .Dims }}
+	if o.{{ .Name }} == "" {
+		panic("pdbgen: {{ $.TableName }}: call Set{{ .MethodName }} before Insert; a vector column has no default value")
+	}
+{{- end }}{{ end }}
 	tx := dbctx.SQLTxFromCtx(ctx, DBName)
 	dbctx.GetOrAddCachedRecord(ctx, o) // 主键还是 0：只登记快照，回滚时恢复成插入前的样子
 	const query = "INSERT INTO {{ .SQLTable }} ({{ .InsertColumns }}) VALUES ({{ .InsertValues }}) RETURNING {{ .PK.Column }}"

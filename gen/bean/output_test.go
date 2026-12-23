@@ -23,7 +23,7 @@ func parseSchema(t *testing.T, src string) *readxml.Schema {
 // TestPtableIsUpToDate 仓库里的 ptable 是由 pdb.xml 生成的最新结果，也没有残留的旧生成文件。
 // 改了 pdb.xml、模板或者生成器，都要重新生成：go run ./gen/bean -schema ./pdb.xml
 func TestPtableIsUpToDate(t *testing.T) {
-	for _, schemaFile := range []string{"../../pdb.xml", "../../dbpool/testdata/partition/pdb.xml"} {
+	for _, schemaFile := range []string{"../../pdb.xml", "../../dbpool/testdata/partition/pdb.xml", "../../dbpool/testdata/vector/pdb.xml"} {
 		t.Run(schemaFile, func(t *testing.T) { checkUpToDate(t, schemaFile) })
 	}
 }
@@ -176,5 +176,41 @@ func TestRunWritesNextToSchema(t *testing.T) {
 	}
 	if log.Len() != 0 {
 		t.Fatalf("内容没变，第二次不应该写任何文件，实际:\n%s", log.String())
+	}
+}
+
+// TestVectorColumnErrors 向量列写错的地方都报出来。
+func TestVectorColumnErrors(t *testing.T) {
+	_, err := generateAll(parseSchema(t, `<pdb>
+  <bean name="A">
+    <variable name="id" type="int64"/>
+    <variable name="e" type="vector(3)"/>
+    <variable name="f" type="vector(0)"/>
+  </bean>
+  <table name="a" bean="A">
+    <primaryKey variable="id" autoIncrement="true"/>
+    <index variable="e"/>
+  </table>
+  <bean name="B">
+    <variable name="uid" type="int64"/>
+    <variable name="createdAt" type="int64"/>
+    <variable name="e" type="vector(3)"/>
+  </bean>
+  <table name="b" bean="B">
+    <primaryKey variable="uid,createdAt"/>
+    <partition variable="createdAt" days="30"/>
+  </table>
+</pdb>`))
+	if err == nil {
+		t.Fatal("应该报错")
+	}
+	for _, want := range []string{
+		`pdb.xml:5: table "a": column "f" has unsupported type "vector(0)"`,
+		`pdb.xml:9: table "a": index (e): vector column "e" cannot be in an index`,
+		`pdb.xml:14: table "b": column "e": vector columns are not supported in partitioned tables`,
+	} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("错误里应该有 %q，实际:\n%v", want, err)
+		}
 	}
 }

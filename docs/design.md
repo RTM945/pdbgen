@@ -370,6 +370,21 @@ ptable.ChatMessageTable.SelectByUidNpcId(ctx, uid, npcId).CreatedAtBetween(from,
 - **清旧数据**是人工 `DETACH` / `DROP` 整个分区，框架不做。
 - genddl 核对分区方式，对不上报错：PostgreSQL 不能把已有的普通表改成分区表，要另建新表、搬数据。加列、加索引改的是父表，自动传到各个分区；给数据多的分区表加索引会挡住写入，和普通表一样要手工处理。分区名也算进 63 字节的检查。
 
+### 4.2 向量列
+
+```xml
+<variable name="embedding" type="vector(1024)"/>
+```
+
+- 用的是 pgvector 的 `vector` 类型，1 到 16000 维。扩展由部署时用超级用户执行 `CREATE EXTENSION vector`，genddl 不管。
+- **只写不读**：生成 `SetEmbedding(v []float32)`，没有 getter，`SELECT` 也不带这一列（1024 维约 4 KB）。查出来的行照样能 `SetEmbedding`，因为不知道库里原来的值，设成一样的也会发 UPDATE。
+- 维数不对时 `SetEmbedding` panic；没给值就 `Insert` 时 panic：这一列是 NOT NULL，没有合理的默认值。
+- 内存里存的是文本写法（`dbctx.Vector`，底层是 string），不和调用方共用切片，快照和回滚跟别的列一样。
+- **最近邻查询手写**，参数用 `dbctx.NewVector(vec)`，扫描用生成的 `selectColumnsXxx` / `scanXxx`，例子见 `dbpool/testdata/vector/ptable/ext_user_memory.go`。手写的 SQL 只看得到已经落库的向量，本事务里刚 `SetEmbedding`、还没提交的看不到。
+- 不能进主键和索引，分区表里不支持。不支持 HNSW / IVFFlat：带 `uid = $1` 过滤时近似索引会查不全。
+- **genddl**：只能随建表一起建。给已有的表加向量列时报错，因为没有默认值，要手工加列、填好数据、设成 NOT NULL 再跑；维数和库里的不一样也报错。换 embedding 模型要重算全部向量，改维数同样手工做。
+- SQL 日志里只写向量的开头和维数，这样的语句不能直接粘到 psql 里跑。
+
 ## 5. 已知缺口
 
 1. **嵌套 savepoint / 部分回滚没有实现**：只有事务级回滚，嵌套事务直接拒绝（`ErrNestedTransaction`）。
@@ -378,12 +393,19 @@ ptable.ChatMessageTable.SelectByUidNpcId(ctx, uid, npcId).CreatedAtBetween(from,
 4. **`dbpool.Query` 没有服务端超时**：只有客户端预算，服务端上限要靠角色级 `statement_timeout` / `transaction_timeout`（见第 3 节）。
 5. **没写 `lock` 的表，行归哪把锁只靠约定**：持有 A 的锁去改 B 的行不拦，和 B 自己的请求并发时会丢更新。归某个玩家的表都应该写 `lock`（2.8）。
 6. **分区表只有按固定天数、只追加一种**：不支持按自然月、按 uid 分区，不支持改行、删行；清旧分区要人工做（4.1）。
+7. **向量只有列类型**：最近邻查询要手写，不支持向量索引（4.2）。
 
 ## 6. 设计提案
 
 - **Procedure 与 Transaction 的职责划分与命名**：[design-procedure-transaction.md](design-procedure-transaction.md)（提案，Phase 1-5 已实施）。实施时并入本文正文，并在变更记录里留痕。
 
 ## 7. 变更记录
+
+### 2026-12-22 支持向量列
+
+- **改了什么**：`<variable>` 的 `type` 新增 `vector(N)`（4.2）；`dbctx` 新增 `Vector`、`NewVector`、`ColumnVector`；genddl 建表、核对维数；SQL 日志截短向量。
+- **影响范围**：没有向量列的表生成的代码不变。
+- **验证状态**：pgvector 0.8.7 / PG 18 上测过插入、修改、回滚、最近邻查询、genddl 重跑无事可做；200 条随机的 1024 维向量存取逐位相同，最近邻的结果和 Go 里精确算的一致。库里没装 pgvector 时这两个连库测试跳过，设了 `PDBGEN_REQUIRE_DB=1` 也一样。
 
 ### 2026-12-22 去掉过度的检查
 

@@ -144,3 +144,15 @@ func TestParseSchemaLineOfMultilineTag(t *testing.T) {
 		t.Fatalf("应该报在第 2 行（<pdb 所在的行），实际: %v", err)
 	}
 }
+
+func TestVectorDims(t *testing.T) {
+	for typ, want := range map[string]int{
+		"vector(1)": 1, "vector(16000)": 16000,
+		"vector": 0, "vector()": 0, "vector(0)": 0, "vector(-1)": 0, "vector(16001)": 0, "vector( 3)": 0, "vector(03)": 0, "vector(3": 0, "int64": 0,
+	} {
+		dims, ok := VectorDims(typ)
+		if ok != (want > 0) || ok && dims != want {
+			t.Errorf("VectorDims(%q) = %d, %v，期望 %d", typ, dims, ok, want)
+		}
+	}
+}

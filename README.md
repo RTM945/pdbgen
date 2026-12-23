@@ -97,6 +97,19 @@ ptable.ChatMessageTable.SelectByUidNpcId(ctx, uid, npcID).CreatedAtBetween(from,
 
 属性写错、元素写错都会报错并指出行号。全部属性和生成规则见 [docs/design.md](docs/design.md) 第 4 节。
 
+### 向量列
+
+`<variable name="embedding" type="vector(1024)"/>`，要先在库里装 pgvector（超级用户执行 `CREATE EXTENSION vector`）。这一列只写不读，最近邻查询自己写，放在 `ptable/ext_*.go` 里：
+
+```go
+m.SetEmbedding(vec) // []float32，维数不对会 panic；Insert 之前必须给值
+
+const query = "SELECT " + selectColumnsUserMemory + ` FROM "public"."user_memory" WHERE "uid" = $1 ORDER BY "embedding" <=> $2 LIMIT $3`
+return dbctx.QueryList(ctx, dbctx.ReaderFromCtx(ctx, DBName), query, scanUserMemory, uid, dbctx.NewVector(vec), n)
+```
+
+规则见 [docs/design.md](docs/design.md) 4.2。
+
 ## 生成
 
 ```bash

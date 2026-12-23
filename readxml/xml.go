@@ -191,6 +191,13 @@ func ParseWhere(bean *Bean, primaryKey, where string) ([]Condition, error) {
 	return conds, nil
 }
 
+// VectorDims 返回类型 vector(N) 的维数。N 是 1 到 16000（pgvector 的上限），括号里外都不能有空格。
+func VectorDims(typ string) (dims int, ok bool) {
+	s, ok := strings.CutPrefix(typ, "vector(")
+	n, err := strconv.Atoi(strings.TrimSuffix(s, ")"))
+	return n, ok && err == nil && n >= 1 && n <= 16000 && typ == fmt.Sprintf("vector(%d)", n)
+}
+
 var (
 	firstCap = regexp.MustCompile(`(.)([A-Z][a-z]+)`)
 	allCap   = regexp.MustCompile(`([a-z0-9])([A-Z])`)

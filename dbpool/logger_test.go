@@ -27,6 +27,8 @@ func TestFormatSQL(t *testing.T) {
 		{`UPDATE "t" SET "a" = $1, "b" = $2 WHERE "id" = $3`, []any{nil, "it's", int64(7)}, `UPDATE "t" SET "a" = NULL, "b" = 'it''s' WHERE "id" = 7;`},
 		{`SELECT $1, $10, $3`, []any{1, 2, 3, 4, 5, 6, 7, 8, 9, 10}, `SELECT 1, 10, 3;`},
 		{`SELECT $1, $2`, []any{true}, `SELECT true, $2;`},
+		// 向量只写开头和维数
+		{`SELECT $1, $2`, []any{dbctx.NewVector([]float32{1, 2}), dbctx.NewVector(make([]float32, 1024))}, `SELECT '[1,2]', '[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0... 1024 dims]';`},
 	} {
 		if got := formatSQL(tc.sql, tc.args); got != tc.want {
 			t.Errorf("formatSQL(%q)\n期望 %s\n实际 %s", tc.sql, tc.want, got)
