@@ -47,6 +47,9 @@ type Schema struct {
 
 	ShowSQL bool
 
+	// SlowSQLMs 执行时间达到它的语句记 Warn 日志，失败的记 Error，不需要打开 showSQL；0 表示不记（dbpool.Config.SlowSQL）。
+	SlowSQLMs int
+
 	AppName string
 
 	Beans  []Bean

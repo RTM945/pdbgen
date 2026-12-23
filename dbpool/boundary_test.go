@@ -243,12 +243,12 @@ func TestNegativeConfigMeansUnset(t *testing.T) {
 func TestSchemaConfig(t *testing.T) {
 	c := SchemaConfig(&readxml.Schema{
 		URL: "postgres://x", PoolMaxConns: 9, PoolMaxConnLifetime: 60,
-		StatementTimeoutMs: 1500, TransactionTimeoutMs: 5000, CommitTimeoutMs: 2000,
+		StatementTimeoutMs: 1500, TransactionTimeoutMs: 5000, CommitTimeoutMs: 2000, SlowSQLMs: 200,
 		ShowSQL: true, AppName: "a",
 	})
 	if c.URL != "postgres://x" || c.MaxConns != 9 || c.MaxConnLifetime != time.Minute ||
 		c.StatementTimeout != 1500*time.Millisecond || c.TransactionTimeout != 5*time.Second ||
-		c.CommitTimeout != 2*time.Second || !c.ShowSQL || c.AppName != "a" {
+		c.CommitTimeout != 2*time.Second || c.SlowSQL != 200*time.Millisecond || !c.ShowSQL || c.AppName != "a" {
 		t.Fatalf("换算不对: %+v", c)
 	}
 	if c.HealthCheckPeriod != 0 || c.MinConns != 0 || c.LockTimeout != 0 {
@@ -321,10 +321,30 @@ func TestStats(t *testing.T) {
 	close(release)
 	wg.Wait()
 
+	// 钩子很慢：不算进耗时
+	_ = WithTx(ctx, func(ctx context.Context) error {
+		dbctx.AfterCommit(ctx, func(context.Context) { time.Sleep(2 * time.Second) })
+		return nil
+	})
+	_ = WithTx(ctx, func(ctx context.Context) error {
+		dbctx.AfterRollback(ctx, func(context.Context) { time.Sleep(2 * time.Second) })
+		return errors.New("business failed")
+	})
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	_ = WithTx(canceled, ok) // BEGIN 就失败
+
 	s := ReadStats()
-	want := ProcedureStats{Committed: 3, Failed: 1, Panicked: 1, TimedOut: 1, Busy: 1}
+	want := ProcedureStats{Committed: 4, Failed: 3, Panicked: 1, TimedOut: 1, Busy: 1}
 	if s.Procedures != want {
 		t.Fatalf("计数不对\n期望 %+v\n实际 %+v", want, s.Procedures)
+	}
+	// 每种结果都正好记一次耗时，加了锁的两次记了等锁
+	if s.ProcedureTime.Count != 10 || s.LockTime.Count != 2 {
+		t.Errorf("耗时的次数应该是 10 和 2，实际 %d 和 %d", s.ProcedureTime.Count, s.LockTime.Count)
+	}
+	if sum := s.ProcedureTime.Sum; sum < 20*time.Millisecond || sum >= 2*time.Second {
+		t.Errorf("总耗时应该包含等超时的 20ms，不包含钩子的 2s，实际 %v", sum)
 	}
 	if s.Pool == nil || s.Pool.MaxConns() <= 0 {
 		t.Fatalf("应该带上连接池的统计，实际 %+v", s.Pool)
@@ -344,7 +364,7 @@ func TestSetLoggerIsConcurrencySafe(t *testing.T) {
 		}
 	})
 	for range 100 {
-		logSQL(t.Context(), time.Now(), "SELECT 1", nil, nil)
+		sqlTracer{showAll: true}.logSQL(t.Context(), 0, "SELECT 1", nil, nil)
 	}
 	wg.Wait()
 }

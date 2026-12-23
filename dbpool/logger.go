@@ -29,12 +29,25 @@ func log() *slog.Logger {
 	return slog.Default()
 }
 
-// sqlTracer 是 ShowSQL 打开时挂在连接上的 pgx tracer（New），每条语句记一条日志。
+// sqlTracer 是 ShowSQL 打开或者配了 SlowSQL 时挂在连接上的 pgx tracer（New），记哪些语句见 level。
 // 用 tracer 而不是在 SQLTx 外面包一层：Query 返回时行还没读，执行中的错误（statement_timeout、除零……）
 // 要读到那里才出现，耗时也没算完；pgx 等结果读完、Rows 关闭时才调 TraceQueryEnd。
 // cost 因此包含调用方逐行 Scan 的时间，不包含等池里连接的时间。
 type sqlTracer struct {
-	beginSQL string // 事务的 BEGIN（DB.beginSQL），成功时不记
+	beginSQL string        // 事务的 BEGIN（DB.beginSQL），不慢、没失败时不记
+	showAll  bool          // Config.ShowSQL：每条语句都记
+	slow     time.Duration // Config.SlowSQL：达到它的记 Warn，0 表示不分快慢
+}
+
+// level 决定一条语句（或一个 Batch）记不记、记什么级别。control 是每个事务都有的 BEGIN / COMMIT。
+func (t sqlTracer) level(cost time.Duration, control bool, err error) (level slog.Level, ok bool) {
+	switch {
+	case err != nil:
+		return slog.LevelError, true
+	case t.slow > 0 && cost >= t.slow:
+		return slog.LevelWarn, true
+	}
+	return slog.LevelInfo, t.showAll && !control
 }
 
 // pgx 在运行时断言 Tracer 有没有实现 BatchTracer，签名写错了编译不报错、batch 不记日志。
@@ -63,15 +76,10 @@ func (t sqlTracer) TraceQueryStart(ctx context.Context, _ *pgx.Conn, data pgx.Tr
 
 func (t sqlTracer) TraceQueryEnd(ctx context.Context, _ *pgx.Conn, data pgx.TraceQueryEndData) {
 	q := ctx.Value(queryTraceKey{}).(*queryTrace)
-	switch q.sql {
-	case t.beginSQL, "commit":
-		if data.Err == nil {
-			return // 每个事务都有，成功的不记
-		}
-	case "rollback":
+	if q.sql == "rollback" {
 		return // 失败也不记：连接已经断了才会失败，断开的原因前面那条语句记过了（见 DB.rollback）
 	}
-	logSQL(ctx, q.start, q.sql, q.args, data.Err)
+	t.logSQL(ctx, time.Since(q.start), q.sql, q.args, data.Err)
 }
 
 func (t sqlTracer) TraceBatchStart(ctx context.Context, _ *pgx.Conn, data pgx.TraceBatchStartData) context.Context {
@@ -86,18 +94,14 @@ func (t sqlTracer) TraceBatchEnd(ctx context.Context, _ *pgx.Conn, data pgx.Trac
 		return // SendBatch 自己就失败时，pgx 在 SendBatch 和 Close 里各调一次
 	}
 	b.logged = true
-	logBatch(ctx, b.start, b.batch, data.Err)
+	t.logBatch(ctx, time.Since(b.start), b.batch, data.Err)
 }
 
 // logSQL 记一条语句。先看这个级别会不会输出，不会就不格式化：格式化一条语句要几百纳秒、好几次分配。
-func logSQL(ctx context.Context, start time.Time, sql string, args []any, err error) {
-	cost := time.Since(start)
-	level := slog.LevelInfo
-	if err != nil {
-		level = slog.LevelError
-	}
+func (t sqlTracer) logSQL(ctx context.Context, cost time.Duration, sql string, args []any, err error) {
+	level, ok := t.level(cost, sql == t.beginSQL || sql == "commit", err)
 	l := log()
-	if !l.Enabled(ctx, level) {
+	if !ok || !l.Enabled(ctx, level) {
 		return
 	}
 
@@ -113,14 +117,10 @@ func logSQL(ctx context.Context, start time.Time, sql string, args []any, err er
 
 // logBatch 一次往返里排队的多条语句。它们是一个整体，所以记成一条而不是 N 条，
 // 否则日志里看不出"这几条是一起发的"。
-func logBatch(ctx context.Context, start time.Time, batch *pgx.Batch, err error) {
-	cost := time.Since(start)
-	level := slog.LevelInfo
-	if err != nil {
-		level = slog.LevelError
-	}
+func (t sqlTracer) logBatch(ctx context.Context, cost time.Duration, batch *pgx.Batch, err error) {
+	level, ok := t.level(cost, false, err)
 	l := log()
-	if !l.Enabled(ctx, level) {
+	if !ok || !l.Enabled(ctx, level) {
 		return
 	}
 

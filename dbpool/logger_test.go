@@ -135,6 +135,78 @@ func TestShowSQL(t *testing.T) {
 	})
 }
 
+// TestSlowSQL 只配 SlowSQL：慢的记 WARN，失败的记 ERROR，其余（包括 BEGIN / COMMIT）不记（连库）。
+func TestSlowSQL(t *testing.T) {
+	reopen(t, func(c *Config) { c.ShowSQL, c.SlowSQL = false, 300*time.Millisecond })
+	var buf bytes.Buffer
+	useLogger(t, slog.New(slog.NewTextHandler(&buf, nil)))
+
+	for _, tc := range []struct {
+		name  string
+		batch bool
+		sql   string
+		want  string // 空表示不记
+	}{
+		{"快的不记", false, "SELECT 1", ""},
+		{"慢的记 WARN", false, "SELECT pg_sleep(0.35)", "level=WARN msg=sql "},
+		{"失败的记 ERROR", false, "SELECT 1/0", "level=ERROR msg=sql "},
+		{"快的 batch 不记", true, "SELECT 1", ""},
+		{"慢的 batch 记 WARN", true, "SELECT pg_sleep(0.35)", `level=WARN msg="sql batch" `},
+		{"失败的 batch 记 ERROR", true, "SELECT 1/0", `level=ERROR msg="sql batch" `},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			buf.Reset()
+			_ = WithTx(t.Context(), func(ctx context.Context) error {
+				tx := dbctx.SQLTxFromCtx(ctx, ptable.DBName)
+				if tc.batch {
+					b := &pgx.Batch{}
+					b.Queue(tc.sql)
+					return tx.SendBatch(ctx, b).Close()
+				}
+				_, err := tx.Exec(ctx, tc.sql)
+				return err
+			})
+			log := buf.String()
+			if tc.want == "" {
+				if log != "" {
+					t.Errorf("不应该有日志，实际:\n%s", log)
+				}
+			} else if strings.Count(log, "\n") != 1 || !strings.Contains(log, tc.want) || !strings.Contains(log, tc.sql+";") {
+				t.Errorf("应该只有一条 %q，实际:\n%s", tc.want, log)
+			}
+		})
+	}
+}
+
+// TestSQLLogLevel 哪些语句记、记什么级别。BEGIN / COMMIT 平时不记，慢了、失败了才记。
+func TestSQLLogLevel(t *testing.T) {
+	boom, none := errors.New("boom"), slog.Level(-100)
+	for _, tc := range []struct {
+		tracer  sqlTracer
+		cost    time.Duration
+		control bool
+		err     error
+		want    slog.Level
+	}{
+		{sqlTracer{showAll: true}, time.Hour, false, nil, slog.LevelInfo}, // 没配 SlowSQL，不分快慢
+		{sqlTracer{showAll: true}, time.Hour, true, nil, none},
+		{sqlTracer{showAll: true, slow: time.Second}, time.Second, false, nil, slog.LevelWarn},
+		{sqlTracer{showAll: true, slow: time.Second}, time.Second - 1, false, nil, slog.LevelInfo},
+		{sqlTracer{slow: time.Second}, time.Second - 1, false, nil, none},
+		{sqlTracer{slow: time.Second}, time.Second, true, nil, slog.LevelWarn},
+		{sqlTracer{slow: time.Second}, 0, true, boom, slog.LevelError},
+		{sqlTracer{slow: time.Second}, time.Hour, false, boom, slog.LevelError},
+	} {
+		got, ok := tc.tracer.level(tc.cost, tc.control, tc.err)
+		if !ok {
+			got = none
+		}
+		if got != tc.want {
+			t.Errorf("%+v cost=%v control=%v err=%v: 期望 %v，实际 %v", tc.tracer, tc.cost, tc.control, tc.err, tc.want, got)
+		}
+	}
+}
+
 // TestBatchLoggedOnce SendBatch 自己就失败时 pgx 调两次 TraceBatchEnd，只记一条。
 func TestBatchLoggedOnce(t *testing.T) {
 	var buf bytes.Buffer
@@ -142,7 +214,7 @@ func TestBatchLoggedOnce(t *testing.T) {
 
 	b := &pgx.Batch{}
 	b.Queue("SELECT 1")
-	var tracer sqlTracer
+	var tracer sqlTracer // 零值：失败的照样记
 	ctx := tracer.TraceBatchStart(t.Context(), nil, pgx.TraceBatchStartData{Batch: b})
 	for range 2 {
 		tracer.TraceBatchEnd(ctx, nil, pgx.TraceBatchEndData{Err: errors.New("boom")})
@@ -164,11 +236,11 @@ func TestLogSkipsDisabledLevel(t *testing.T) {
 	var buf bytes.Buffer
 	useLogger(t, slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelError})))
 
-	args := []any{int64(1)}
-	if n := testing.AllocsPerRun(100, func() { logSQL(t.Context(), time.Now(), "SELECT $1", args, nil) }); n != 0 {
+	tracer, args := sqlTracer{showAll: true}, []any{int64(1)}
+	if n := testing.AllocsPerRun(100, func() { tracer.logSQL(t.Context(), 0, "SELECT $1", args, nil) }); n != 0 {
 		t.Fatalf("Info 关掉时记一条 SQL 日志不应该分配，实际 %.0f 次", n)
 	}
-	logSQL(t.Context(), time.Now(), "SELECT $1", args, errors.New("boom"))
+	tracer.logSQL(t.Context(), 0, "SELECT $1", args, errors.New("boom"))
 	if log := buf.String(); !strings.Contains(log, "level=ERROR") || !strings.Contains(log, "SELECT 1;") {
 		t.Fatalf("失败的语句照样要记 Error，实际:\n%s", log)
 	}

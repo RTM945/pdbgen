@@ -32,10 +32,8 @@ func TryAdvisoryLock2(ns, id int32) LockSpec { return LockSpec{try: true, args: 
 // AdvisoryLock2 双 int32 的阻塞锁。
 func AdvisoryLock2(ns, id int32) LockSpec { return LockSpec{args: []any{ns, id}} }
 
+// acquire 只由 DB.acquire 调用，l 不是零值。
 func (l LockSpec) acquire(ctx context.Context, tx dbctx.SQLTx) error {
-	if l.args == nil {
-		return nil
-	}
 	fn := "pg_advisory_xact_lock"
 	if l.try {
 		fn = "pg_try_advisory_xact_lock"
@@ -125,12 +123,14 @@ func (d *DB) procedure(ctx context.Context, opts ProcedureOptions, fn func(conte
 	// 钩子在事务之外执行：保留调用方的值，去掉取消和超时——事务预算不应该把提交后的发包打死。
 	hookCtx := context.WithoutCancel(ctx)
 
+	start := time.Now()
 	tx, err := d.pool.BeginTx(ctx, pgx.TxOptions{BeginQuery: d.beginSQL})
 	if err != nil {
+		d.stats.procedureTime.observe(time.Since(start))
 		return d.failed(ctx, err)
 	}
 	txn := newTransaction(tx)
-	txn.dbName = d.name
+	txn.dbName, txn.start = d.name, start
 	// 加锁在 fn 之前：fn 里登记的行，都是持有这把锁之后读出来的
 	txn.lockKey, txn.locked = opts.Lock.bigint()
 	ctx = dbctx.WithTransaction(ctx, txn)
@@ -155,7 +155,7 @@ func (d *DB) procedure(ctx context.Context, opts ProcedureOptions, fn func(conte
 		}
 	}()
 
-	if err = opts.Lock.acquire(ctx, txn.SQLTx()); err == nil {
+	if err = d.acquire(ctx, opts.Lock, txn.SQLTx()); err == nil {
 		if err = fn(ctx); err == nil {
 			err = txn.flush(ctx)
 		}
@@ -168,6 +168,9 @@ func (d *DB) procedure(ctx context.Context, opts ProcedureOptions, fn func(conte
 
 	err = d.commit(ctx, tx)
 	ended = true
+	if !errors.Is(err, pgx.ErrTxCommitRollback) { // 那种情况由下面的 rollback 记
+		d.stats.procedureTime.observe(time.Since(start))
+	}
 	switch {
 	case err == nil:
 		txn.end()
@@ -187,6 +190,17 @@ func (d *DB) procedure(ctx context.Context, opts ProcedureOptions, fn func(conte
 	}
 }
 
+// acquire 拿咨询锁，并记下耗时（Stats.LockTime）。
+func (d *DB) acquire(ctx context.Context, lock LockSpec, tx dbctx.SQLTx) error {
+	if lock.args == nil {
+		return nil
+	}
+	start := time.Now()
+	err := lock.acquire(ctx, tx)
+	d.stats.lockTime.observe(time.Since(start))
+	return err
+}
+
 // commit 发 COMMIT 并等结果。COMMIT 不受预算限制：一旦发出去就要等到结果——ctx 到期时 pgx 会断开连接，
 // 而 COMMIT 可能已经在 PG 上执行完了，客户端就不知道到底提交没有，重试会重复发放。
 // 但也不能无限等：网络半断时 pgx 会一直等到 TCP 超时。超过 commitTimeout 按结果不确定处理。
@@ -202,6 +216,7 @@ func (d *DB) rollback(hookCtx context.Context, tx pgx.Tx, txn *transaction) {
 	ctx, cancel := context.WithTimeout(hookCtx, d.commitTimeout)
 	defer cancel()
 	_ = tx.Rollback(ctx) // 连接断了或者等超时也没关系：连接会被关掉，服务端随之回滚
+	d.stats.procedureTime.observe(time.Since(txn.start))
 	runHooks(hookCtx, "after-rollback", txn.afterRollback)
 }
 

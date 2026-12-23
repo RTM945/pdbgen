@@ -64,7 +64,7 @@ err = logDB.WithTx(ctx, func(ctx context.Context) error {
 <pdb url="postgres://app:app@127.0.0.1:6432/gamedb?sslmode=disable"
      genOutput="./ptable" schema="public"
      poolMaxConns="100" statementTimeoutMs="5000" lockTimeoutMs="1000" transactionTimeoutMs="5000"
-     showSQL="true" appName="lobby-svc">
+     showSQL="true" slowSQLMs="200" appName="lobby-svc">
 
     <bean name="RedEnvelope">
         <variable name="id" type="int64"/> 自增主键

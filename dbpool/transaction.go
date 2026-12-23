@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"runtime/debug"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -20,7 +21,8 @@ type recordKey struct {
 // transaction 实现 dbctx.Transaction：一次 Procedure 的工作集。
 type transaction struct {
 	tx     dbctx.SQLTx
-	dbName string // Config.Name
+	dbName string    // Config.Name
+	start  time.Time // Procedure 开始的时刻（等连接之前），Stats.ProcedureTime 从这里算
 
 	// 持有的 bigint 咨询锁（ProcedureOptions.Lock）：声明了 lock 的表，只有这把锁保护的行可以改
 	lockKey int64

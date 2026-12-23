@@ -238,15 +238,28 @@ Procedure(ctx, ProcedureOptions{Lock: AdvisoryLock2(ns, id)}, fn)      // 双 in
 `dbpool.ReadStats()` 返回 Open 以来的计数快照，由使用方导出到自己的监控（比如用 `expvar.Func` 包一层）；框架不依赖任何监控库，也不注册 expvar。
 
 - `Procedures`：每次 Procedure 按结果记一项：`Committed`、`Busy`（锁没拿到）、`TimedOut`（超过预算）、`Failed`（其他原因没有提交，包括 BEGIN 失败和 `runtime.Goexit`）、`Panicked`、`Unknown`（提交结果不确定）。被拒绝的调用（嵌套、没有打开）不计。
+- `ProcedureTime`：每次 Procedure 的耗时分布，从等池里的连接开始，到 COMMIT / ROLLBACK 有了结果，不含钩子。不管什么结果都记一次，`Count` 等于 `Procedures` 各项之和。
+- `LockTime`：拿咨询锁那条语句的耗时分布（一次往返加上等锁），拿到、没拿到都记；不加锁的 Procedure 不记。
+- 两个分布都是 `Histogram{Count, Sum, Buckets}`，形状和 Prometheus 的 histogram 一样：桶是累计的，上界固定，从 1ms 到 10s。
 - `Pool`：pgxpool 的统计（连接数、借连接的次数和等待时间、等不到连接的次数等）。
-- 开销：每次 Procedure 在它的结果计数上做一次原子加法（`procedureCounters` 是 atomic：各个请求 goroutine 不加锁地累加）。
+- 怎么看：`ProcedureTime` 变慢时，`LockTime` 跟着变慢是在等锁，`Pool` 的等待时间变长是连接不够，都没有就是 SQL 或业务代码慢，看慢 SQL 日志（3.4）。
+- 开销：每次 Procedure 做几次原子加法，不分配内存（`procedureCounters` 是 atomic：各个请求 goroutine 不加锁地累加）。
 
 ### 3.4 SQL 日志
+
+两个开关，都不写时一条也不记：
+
+| | 正常的语句 | 慢的语句 | 失败的语句 | BEGIN / COMMIT |
+|---|---|---|---|---|
+| `showSQL="true"` | Info | Info（同时配了 `slowSQLMs` 时 Warn） | Error | 失败才记 |
+| `slowSQLMs="200"`（`Config.SlowSQL`） | 不记 | Warn | Error | 慢了、失败才记 |
+
+线上建议只配 `slowSQLMs`。慢是指 `cost` 达到这个值，阻塞版咨询锁等锁的时间也算。日志里有参数的字面量，两个开关都一样。
 
 `showSQL="true"`（`Config.ShowSQL`）时给连接挂 pgx 的 tracer（`sqlTracer`），每条语句记一条 `sql` 日志，一个 Batch 合并成一条 `sql batch`，参数换成字面量，可以直接粘去 psql 跑。落点用 `dbpool.SetLogger` 换，任何时候都可以调用（`sqlLog` 是 atomic：随时可能被写，每条日志都不加锁地读）；不设就用调用时的 `slog.Default()`。
 
 - 结果读完、`Rows` 关闭时才记：执行中的错误（`statement_timeout`、除零……）要读行时才出现，`Query` 返回时还看不到。所以 `cost` 包含调用方逐行 `Scan` 的时间，不包含等池里连接的时间。
-- BEGIN、COMMIT 失败才记（每个事务都有，成功的不记）；ROLLBACK 不记，它只在连接已经断了时失败。
+- BEGIN、COMMIT 慢了或失败才记（每个事务都有，正常的不记）；ROLLBACK 不记，它只在连接已经断了时失败。
 - 手写 SQL 自己发的 Batch 也记。flush 的 UPDATE 没命中行（`ErrRowNotFound`）对 pgx 来说是成功的，日志里是 INFO，错误由 `Procedure` 返回。
 - 日志是在 tracer 里记的：按调用栈找业务代码位置的 handler，除了 pdbgen 还要跳过 `github.com/jackc/pgx` 的帧。
 - 先看这个级别会不会输出，不会就不格式化：格式化一条语句约 750ns、6 次分配。以前 showSQL 打开、handler 只收 Error 时，一次最小的 Procedure 从 61 次分配变成 82 次。
@@ -344,6 +357,15 @@ genddl 的输出包在 `BEGIN; ... COMMIT;` 里（PostgreSQL 的 DDL 是事务�
 - **改了什么**：运行时、两个生成器、模板里所有的报错、panic、日志、命令行参数说明，以及 genddl 输出的注释，都改成简单的英文。代码注释和文档还是中文。
 - **影响范围**：只有文字变了，错误类型、SQLSTATE、什么时候报错都不变。按中文文字匹配错误的代码要改（本来就应该用 `errors.Is` / `errors.As`）。生成代码里 `Insert` 的 panic 文字也变了，重新生成后才是英文。
 - 顺带改正：改别的锁保护的行时，旧提示说"把几个 key 都写上"，但 `AdvisoryLock` 只收一个 key，英文版去掉了这句。
+
+### 2026-12-22 慢 SQL 日志、耗时统计
+
+- **改了什么**：
+  - `pdb.xml` 新增 `slowSQLMs`（`Config.SlowSQL`）：达到它的语句记 Warn，失败的记 Error，不需要打开 `showSQL`（3.4）。
+  - `Stats` 新增 `ProcedureTime`、`LockTime` 两个耗时分布（3.3）。
+- **为什么**：以前线上变慢时看不出慢在哪：日志只能全开或全关，统计只有次数。
+- **影响范围**：没配 `slowSQLMs` 时日志不变。生成代码不变。
+- **验证状态**：`go vet`、全量测试（连库）、`-race ./dbpool` 在本地 PG 18 直连通过。不记日志时，最小的 Procedure 还是 73 次分配。
 
 ### 2026-12-21 生成 Select 链：索引上的范围、排序、LIMIT 查询
 

@@ -81,6 +81,10 @@ type Config struct {
 
 	// ShowSQL 把每条语句（参数换成字面量）记一条 Info 日志，落点见 SetLogger。
 	ShowSQL bool
+
+	// SlowSQL 大于 0 时，执行时间达到它的语句记一条 Warn，失败的语句记一条 Error，不需要打开 ShowSQL。
+	// 日志里有参数的字面量（同 ShowSQL）。
+	SlowSQL time.Duration
 }
 
 const defaultCommitTimeout = 30 * time.Second
@@ -105,6 +109,7 @@ func SchemaConfig(s *readxml.Schema) Config {
 		ServerTransactionTimeout:        ms(s.ServerTransactionTimeoutMs),
 		CommitTimeout:                   ms(s.CommitTimeoutMs),
 		ShowSQL:                         s.ShowSQL,
+		SlowSQL:                         ms(s.SlowSQLMs),
 	}
 }
 
@@ -176,8 +181,8 @@ func New(ctx context.Context, cfg Config) (*DB, error) {
 	if d.commitTimeout <= 0 {
 		d.commitTimeout = defaultCommitTimeout
 	}
-	if cfg.ShowSQL {
-		pc.ConnConfig.Tracer = sqlTracer{beginSQL: d.beginSQL}
+	if cfg.ShowSQL || cfg.SlowSQL > 0 {
+		pc.ConnConfig.Tracer = sqlTracer{beginSQL: d.beginSQL, showAll: cfg.ShowSQL, slow: cfg.SlowSQL}
 	}
 	if d.pool, err = pgxpool.NewWithConfig(ctx, pc); err != nil {
 		return nil, err
@@ -292,6 +297,13 @@ func overBudget(ctx context.Context, err error) bool {
 type Stats struct {
 	Procedures ProcedureStats
 
+	// ProcedureTime 是每次 Procedure 的耗时：从等池里的连接开始，到 COMMIT / ROLLBACK 有了结果，不含钩子。
+	// 不管什么结果都记一次，所以它的 Count 等于 Procedures 各项之和。
+	ProcedureTime Histogram
+
+	// LockTime 是拿咨询锁那条语句的耗时（一次往返加上等锁），拿到、没拿到都记；不加锁的 Procedure 不记。
+	LockTime Histogram
+
 	// Pool 是 pgxpool 的统计：连接数、借连接的次数和等待时间等。没有打开时为 nil。
 	Pool *pgxpool.Stat
 }
@@ -309,6 +321,8 @@ type ProcedureStats struct {
 // procedureCounters 由执行 Procedure 的各个 goroutine 不加锁地累加、ReadStats 读取，所以是 atomic。
 type procedureCounters struct {
 	committed, busy, timedOut, failed, panicked, unknown atomic.Uint64
+
+	procedureTime, lockTime histogram
 }
 
 // ReadStats 返回默认句柄的计数；没有打开时返回零值。
@@ -331,6 +345,9 @@ func (d *DB) Stats() Stats {
 			Panicked:  d.stats.panicked.Load(),
 			Unknown:   d.stats.unknown.Load(),
 		},
+		ProcedureTime: d.stats.procedureTime.snapshot(),
+		LockTime:      d.stats.lockTime.snapshot(),
+
 		Pool: d.pool.Stat(),
 	}
 }

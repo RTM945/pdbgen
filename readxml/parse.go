@@ -124,6 +124,7 @@ func (p *parser) schema(root *node) *Schema {
 		"serverTransactionTimeoutMs":        &s.ServerTransactionTimeoutMs,
 		"commitTimeoutMs":                   &s.CommitTimeoutMs,
 		"showSQL":                           &s.ShowSQL,
+		"slowSQLMs":                         &s.SlowSQLMs,
 		"appName":                           &s.AppName,
 	})
 	for _, c := range root.children {
