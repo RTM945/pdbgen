@@ -75,10 +75,10 @@ func TestParseSchemaRejects(t *testing.T) {
     <primaryKey variable="id" autoIncrement="true"/>
     <index variable="id" uniqe="true"/>
   </table>
-</pdb>`, []string{"pdb.xml:5: <index> 不认识的属性 uniqe，是不是 unique？"}},
+</pdb>`, []string{"pdb.xml:5: <index> 不认识的属性 uniqe"}},
 		{"根元素的属性拼错", `<pdb poolMaxConn="3" statementTimeoutMS="10">` + validTable + `</pdb>`, []string{
-			"pdb.xml:1: <pdb> 不认识的属性 poolMaxConn，是不是 poolMaxConns？",
-			"<pdb> 不认识的属性 statementTimeoutMS，是不是 statementTimeoutMs？",
+			"pdb.xml:1: <pdb> 不认识的属性 poolMaxConn",
+			"<pdb> 不认识的属性 statementTimeoutMS",
 		}},
 		{"完全不认识的属性", `<pdb sensitive="true">` + validTable + `</pdb>`, []string{"不认识的属性 sensitive"}},
 		{"元素名写错", `<pdb>` + validTable + `<table name="t" bean="Probe"><indexes variable="uid"/></table></pdb>`,
@@ -142,19 +142,5 @@ func TestParseSchemaLineOfMultilineTag(t *testing.T) {
 </pdb>`)
 	if err == nil || !strings.HasPrefix(err.Error(), "pdb.xml:2: ") {
 		t.Fatalf("应该报在第 2 行（<pdb 所在的行），实际: %v", err)
-	}
-}
-
-func TestDistance(t *testing.T) {
-	for _, tc := range []struct {
-		a, b string
-		want int
-	}{
-		{"", "", 0}, {"unique", "unique", 0}, {"uniqe", "unique", 1}, {"poolMaxConn", "poolMaxConns", 1},
-		{"abc", "", 3}, {"kitten", "sitting", 3},
-	} {
-		if got := distance(tc.a, tc.b); got != tc.want {
-			t.Errorf("distance(%q, %q) = %d，期望 %d", tc.a, tc.b, got, tc.want)
-		}
 	}
 }

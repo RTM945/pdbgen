@@ -5,9 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"maps"
 	"os"
-	"slices"
 	"strconv"
 	"strings"
 )
@@ -215,7 +213,7 @@ func (p *parser) attrs(n *node, fields map[string]any, required ...string) {
 		dst, ok := fields[name]
 		switch {
 		case !ok:
-			p.errorf(n.line, "<%s> 不认识的属性 %s%s", n.name, name, suggest(name, fields))
+			p.errorf(n.line, "<%s> 不认识的属性 %s", n.name, name)
 			continue
 		case seen[name]:
 			p.errorf(n.line, "<%s> 的属性 %s 写了两次", n.name, name)
@@ -265,39 +263,4 @@ func kindOf(dst any) string {
 		return "布尔值（true / false）"
 	}
 	return "整数"
-}
-
-// suggest 给拼错的属性名找最像的已知属性：只差大小写，或者编辑距离不超过 2。
-func suggest(name string, fields map[string]any) string {
-	best, bestDist := "", 3
-	for _, k := range slices.Sorted(maps.Keys(fields)) { // 排序：距离相同时结果固定
-		if d := distance(strings.ToLower(name), strings.ToLower(k)); d < bestDist {
-			best, bestDist = k, d
-		}
-	}
-	if best == "" {
-		return ""
-	}
-	return "，是不是 " + best + "？"
-}
-
-// distance 是两个字符串的编辑距离（Levenshtein）。
-func distance(a, b string) int {
-	prev := make([]int, len(b)+1)
-	cur := make([]int, len(b)+1)
-	for j := range prev {
-		prev[j] = j
-	}
-	for i := range len(a) {
-		cur[0] = i + 1
-		for j := range len(b) {
-			cost := 1
-			if a[i] == b[j] {
-				cost = 0
-			}
-			cur[j+1] = min(prev[j+1]+1, cur[j]+1, prev[j]+cost)
-		}
-		prev, cur = cur, prev
-	}
-	return prev[len(b)]
 }

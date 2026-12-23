@@ -26,12 +26,11 @@ func TestSelectMisuseDoesNotCompile(t *testing.T) {
 		"13": `WhereConfId(">", 2).OrderById undefined`,                // 范围在 conf_id 上只能按 conf_id 排
 		"14": "cannot use big (variable of type int64) as int32 value", // 值的类型是列的类型
 		"15": "Limit(3).First undefined",                               // Limit 之后只有 List
-		"16": "Desc().Desc undefined",                                  // Desc 一次
-		"17": `WhereId(">", 1).List undefined`,                         // 没写 OrderBy
-		"18": `AndId("<", 9).AndId undefined`,                          // 最多两个条件
-		"19": "Select(ctx).WhereConfId undefined",                      // conf_id 前面要先定 uid
-		"20": "SelectByUidActId undefined",                             // 唯一索引的等值查询用 GetByUidActId
-		"21": `WhereConfId(">", 2).AndId undefined`,                    // And 只能在同一列
+		"16": `WhereId(">", 1).List undefined`,                         // 没写 OrderBy
+		"17": `AndId("<", 9).AndId undefined`,                          // 最多两个条件
+		"18": "Select(ctx).WhereConfId undefined",                      // conf_id 前面要先定 uid
+		"19": "SelectByUidActId undefined",                             // 唯一索引的等值查询用 GetByUidActId
+		"20": `WhereConfId(">", 2).AndId undefined`,                    // And 只能在同一列
 	}
 	got := map[string]string{}
 	for line := range strings.Lines(string(out)) {

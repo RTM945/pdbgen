@@ -180,7 +180,7 @@ b.SetTotal(42)
 
 - **再连别的库**：`dbpool.New(ctx, Config) (*DB, error)` 开一个句柄，`DB` 的 `Procedure` / `WithTx` / `Query` / `Close` / `Stats` 和包级函数一样，各用各的连接池和参数。每个 `pdb.xml` 写一个不同的 `name`（只连一个库可以不写），`Config.Name` 取它；生成器把它生成成包里的常量 `DBName`（文件 `pdb.pdb.go`）。事务和 `Query` 放进 ctx 的连接池都记着自己是哪个库开的，`dbctx.SQLTxFromCtx(ctx, db)` / `ReaderFromCtx(ctx, db)` 按库名取，对不上直接 panic（误用，见 2.7）：否则在 A 库的事务里查 B 库的表，SQL 会发到 A 库上，到运行时才报"表不存在"，同名的表还会读写错。生成的 `GetById` 先取事务、再查缓存，同理。不同库的事务不能嵌套（`ErrNestedTransaction`），也不会一起提交。
 
-- **零值用默认值**：`Config`（以及 `pdb.xml`）里没写的连接池参数沿用 pgx 的默认值（连接串里的 `pool_max_conns` 等参数照常生效），只有写了的才覆盖。负数、`MinConns` 大于 `MaxConns` 时 `Open` 报错。以前没写的属性被当成 0 覆盖上去：`poolHealthCheckPeriod` 没写时 pgx 的后台 goroutine 会 panic，整个进程崩掉；`poolMaxConnLifetime` 没写时连接永不过期。
+- **零值用默认值**：`Config`（以及 `pdb.xml`）里没写的连接池参数沿用 pgx 的默认值（连接串里的 `pool_max_conns` 等参数照常生效），只有写了的才覆盖。负数当没写；`MinConns` 大于 `MaxConns` 时 `Open` 报错。以前没写的属性被当成 0 覆盖上去：`poolHealthCheckPeriod` 没写时 pgx 的后台 goroutine 会 panic，整个进程崩掉；`poolMaxConnLifetime` 没写时连接永不过期。
 - `statementTimeoutMs` / `idleInTransactionSessionTimeoutMs` / `lockTimeoutMs` 拼进 BEGIN：`BEGIN; SET LOCAL statement_timeout = ...; ...`。不带参数的 Exec 走简单协议，一次往返发完，所以**每个事务都有这三个超时**，加不加锁都一样，也不多花往返。不足 1ms 的超时按 1ms 下发（PostgreSQL 里 0 表示不限）。
 - `transactionTimeoutMs` 是客户端预算：一次 `Procedure`（BEGIN 到 COMMIT 前）或一次 `dbpool.Query` 回调的总时长上限。超过时返回 `ErrTimeout`（同时满足 `errors.Is(err, context.DeadlineExceeded)`）；调用方自己的 ctx 到期或被取消时不带 `ErrTimeout`，调用方能分清"服务端慢了"和"客户端走了"。pgx 默认在 ctx 到期时只断开本地连接、**不发 CancelRequest**——服务端的语句要靠 `statement_timeout` 停下来。
 - `serverTransactionTimeoutMs`（`Config.ServerTransactionTimeout`）是服务端的兜底：PG 17+ 的 `transaction_timeout`，和另外三个一起拼进 BEGIN。客户端预算到期后，服务端的事务可能还在跑，`statement_timeout` 管不住"每条都不慢、加起来很慢"，也管不住语句之间的空闲；有了它，服务端的事务也有总时长上限。注意：
@@ -284,7 +284,7 @@ ptable.UserTable.Select(ctx).WhereId(">", lastID).OrderById().Limit(1000).List()
 
 - pdb.xml 不用写任何东西：pdb.xml 只描述表，查询的条件在调用处给。更复杂的查询照旧手写 SQL（`ext_*.go`）。
 - 入口：主键 (id) 和每个普通索引 (c0, …, cn-1) 的每个前缀 c0…ck-1（k < n）一个入口，`k = 0` 是 `Select(ctx)`，否则 `SelectBy<c0…ck-1>(ctx, …)`，参数是这几列的等值；入口的下一列是 ck，几个索引前缀相同时一个入口有几个下一列。整个索引都等值的不生成（唯一索引用 `GetByXxx`，非唯一用 `ListByXxx`）；部分索引不生成。列的类型不限。
-- 每一步是生成的一个类型，只带合法的下一步：入口上是下一列的 `Where<列>(op, v)` 和 `OrderBy<列>()`；`Where<列>` 之后只有同一列的 `And<列>(op, v)` 和 `OrderBy<列>()`；`And<列>` 之后只有 `OrderBy<列>()`。`OrderBy<列>` 返回 `dbctx.Ordered[*Xxx]`：`Desc()`、`Limit(n)`、`List()`、`First()`；`Desc` 之后没有 `Desc`，`Limit` 之后只有 `List`（`First` 自己就是 `LIMIT 1`）。`v` 的类型是列的类型，字面量直接写。所以列不在索引里、范围加在等值列上、按别的列排、少了 `OrderBy`、`Limit` 后接 `First` 这些都编译不过（`ptable/select_misuse_test.go` 守着）。中间类型导出（`MailSelectByUid` 这样），调用方能写返回半条链的函数。
+- 每一步是生成的一个类型，只带合法的下一步：入口上是下一列的 `Where<列>(op, v)` 和 `OrderBy<列>()`；`Where<列>` 之后只有同一列的 `And<列>(op, v)` 和 `OrderBy<列>()`；`And<列>` 之后只有 `OrderBy<列>()`。`OrderBy<列>` 返回 `dbctx.Ordered[*Xxx]`：`Desc()`、`Limit(n)`、`List()`、`First()`；`Limit` 之后只有 `List`（`First` 自己就是 `LIMIT 1`）。`v` 的类型是列的类型，字面量直接写。所以列不在索引里、范围加在等值列上、按别的列排、少了 `OrderBy`、`Limit` 后接 `First` 这些都编译不过（`ptable/select_misuse_test.go` 守着）。中间类型导出（`MailSelectByUid` 这样），调用方能写返回半条链的函数。
 - 编译期查不出来、运行时 panic 的只有：运算符不是 `>`、`>=`、`<`、`<=`（等值写在 `SelectBy…` 的参数里），`Where` 和 `And` 在同一边，`Limit(n ≤ 0)`。SQL 的等值部分是生成的常量，范围、`DESC`、`LIMIT` 由 `dbctx.Select` 拼，列名都来自生成器，运算符只有这四个，没有调用方传进来的文字。
 - 补主键当第二排序列，排序列有相同值时顺序也确定；`Desc` 两列一起倒序。排序列就是主键时只排一列。PostgreSQL 在 (uid, col) 索引上走 Index Scan 加 Incremental Sort（只在相同值之间排），带 LIMIT 时读的行数和 LIMIT 相当；行数少、没有 LIMIT 时规划器也可能选 Bitmap Scan 再排序，排的只是查出来的这些行。
 - 等值列和排序列（不含主键）进 `CheckPredicate`；带 `Limit` / `First` 时还要过 `CheckNoPendingDelete`（2.3）。
@@ -296,7 +296,7 @@ ptable.UserTable.Select(ctx).WhereId(">", lastID).OrderById().Limit(1000).List()
 
 genbeans 给每张表生成 `<genOutput>/<表名>.pdb.go`。`genOutput` 相对 pdb.xml 所在的目录（默认 `./ptable`），在哪个目录下运行生成器都一样。内容没变的文件不重写；输出目录里不再需要的生成文件（第一行是生成标记的 `.go` 文件）会被删掉，手写的文件不碰——所以从 pdb.xml 里删掉一张表，或者从以前的 `<表名>.go` 换成 `<表名>.pdb.go`，重新生成一次就干净了。生成的 SQL 里表名带 schema（`"public"."user_mail"`），和 genddl 建表的位置一致，不依赖连接的 search_path；`schema` 属性默认 `public`。
 
-`pdb.xml` 由 `readxml.LoadSchema` 读，生成器和 `dbpool.Init` 用的是同一份结果。不认识的元素和属性、写不对的值（整数、布尔值）、缺少的必填属性、重复的 `<primaryKey>` 都报错，带 `文件:行号`，一次全部报出来；拼错的属性名会提示最像的那个（`<index> 不认识的属性 uniqe，是不是 unique？`）。以前这些都被 `encoding/xml` 悄悄忽略：`uniqe="true"` 会生成非唯一的 `ListByXxx`、DDL 建成普通索引，唯一约束就这么没了。元素后面的文字（`<variable .../> 自增`）是注释，不检查。
+`pdb.xml` 由 `readxml.LoadSchema` 读，生成器和 `dbpool.Init` 用的是同一份结果。不认识的元素和属性、写不对的值（整数、布尔值）、缺少的必填属性、重复的 `<primaryKey>` 都报错，带 `文件:行号`，一次全部报出来。以前这些都被 `encoding/xml` 悄悄忽略：`uniqe="true"` 会生成非唯一的 `ListByXxx`、DDL 建成普通索引，唯一约束就这么没了。元素后面的文字（`<variable .../> 自增`）是注释，不检查。
 
 生成器只接受框架支持的 schema，其余直接报错：
 
@@ -306,8 +306,8 @@ genbeans 给每张表生成 `<genOutput>/<表名>.pdb.go`。`genOutput` 相对 p
 - 类型只能是 `int64` / `int32` / `int16` / `int8` / `string` / `bool` / `float32` / `float64`；
 - `lock` 必须是 bean 里的 int64 变量（2.8）；列名也不能是 `foreign`、`lockKey`、`markForeign`（和归属检查的字段、方法冲突）；
 - 同一组列只能有一个索引，也不能和主键相同；一个 bean 只能映射一张表。
-- 表名只能是小写字母开头的 snake_case（它同时是 SQL 表名、文件名和 Go 名字的一部分），生成的文件名不能带平台后缀：表名 `item_linux` 生成的 `item_linux.pdb.go` 只在 Linux 上编译，直接报错。以前文件名是 `<表名>.go`，表名 `ab_test` 生成的 `ab_test.go` 被当成测试文件，整张表悄悄地从构建里消失。
-- 不同的表不能生成同一个包级名字（`user_mail` 和 `user__mail` 都生成 `UserMailTable`；bean `Mail` 的 `boxIdx` 和 bean `MailBox` 的 `idx` 都生成 `dirtyMailBoxIdx`）：生成器解析生成出来的代码，撞上了就报错，指到 pdb.xml 的行，而不是留下一个编不过的包。
+- 表名只能是小写字母开头的 snake_case（它同时是 SQL 表名、文件名和 Go 名字的一部分）。生成的文件叫 `<表名>.pdb.go`，所以表名以 `_test` 结尾没有问题，不会被当成测试文件。以 `_linux`、`_amd64` 这类平台名结尾的，Go 只在那个平台上编译，生成器不检查，不要这样起名。
+- 不同的表不能生成同一个包级名字（`user_mail` 和 `user__mail` 都生成 `UserMailTable`；bean `Mail` 的 `boxIdx` 和 bean `MailBox` 的 `idx` 都生成 `dirtyMailBoxIdx`）：生成器不检查，编译时报重复声明。
 - 部分索引：`where` 是逗号分隔的 `变量=常量`（之间是 AND），只支持 bool 列（`true` / `false`）和整数列（按类型校验范围），不能用主键，同一列不能出现两次；必须写 `method`（大写字母开头的 Go 标识符），普通索引不能写 `method`；不写 `variable` 时索引建在主键上、查询没有参数，这时不能 unique；列加条件相同的部分索引不能重复，生成的方法名不能和别的查询重复。
 
 genddl 的输出包在 `BEGIN; ... COMMIT;` 里（PostgreSQL 的 DDL 是事务性的），执行到一半失败不会留下半套结构。表名、列名、主键名、索引名都不能超过 63 字节：PostgreSQL 会把更长的名字截断，genddl 按全名就再也找不到它，每次都重新生成 `CREATE INDEX`、永远不检查定义；主键名超长时每次都报名字对不上。拼出来的名字太长时用 `<index name="...">` / `<primaryKey name="...">` 起一个短的。表、主键、索引在一个 schema 里共用名字，重名也报错。`CREATE INDEX` 不带 `CONCURRENTLY`（它不能放在事务里），给有大量数据的表加索引会挡住写入，这种情况要手工改成 `CONCURRENTLY` 单独执行。
@@ -327,6 +327,17 @@ genddl 的输出包在 `BEGIN; ... COMMIT;` 里（PostgreSQL 的 DDL 是事务�
 - **Procedure 与 Transaction 的职责划分与命名**：[design-procedure-transaction.md](design-procedure-transaction.md)（提案，Phase 1-5 已实施）。实施时并入本文正文，并在变更记录里留痕。
 
 ## 7. 变更记录
+
+### 2026-12-22 去掉过度的检查
+
+- **去掉的**：
+  - `readxml` 里拼错属性名时的提示（`suggest`、编辑距离）：报错里已经有行号和写错的属性名。
+  - genbeans 检查不同的表生成同一个包级名字（`checkDeclarations`）：编译时会报重复声明。
+  - genbeans 检查文件名带平台后缀（`buildsEverywhere`）：没有人这样起表名。
+  - `dbctx.Descending`：`Desc` 直接返回 `Ordered`，写两次 `Desc` 和写一次一样。
+  - `Config` 里负数报错：负数当没写，`CommitTimeout` 也一样（用默认的 30s）。
+- **留着的**：写错了不报错或者很难查的检查，比如不认识的属性、标识符超过 63 字节、索引重名。
+- **影响范围**：原来能用的写法都不变，生成代码不变。
 
 ### 2026-12-21 生成 Select 链：索引上的范围、排序、LIMIT 查询
 

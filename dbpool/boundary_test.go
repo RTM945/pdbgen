@@ -201,7 +201,7 @@ func TestOpenAppliesConfig(t *testing.T) {
 	}
 }
 
-// TestOpenRejectsBadConfig 负数和互相矛盾的配置直接报错，不打开连接池。
+// TestOpenRejectsBadConfig 互相矛盾的配置直接报错，不打开连接池。
 func TestOpenRejectsBadConfig(t *testing.T) {
 	reopen(t, func(*Config) {})
 	Close()
@@ -211,8 +211,6 @@ func TestOpenRejectsBadConfig(t *testing.T) {
 		cfg  Config
 		want string
 	}{
-		{Config{URL: url, MaxConns: -1}, "MaxConns"},
-		{Config{URL: url, CommitTimeout: -time.Second}, "CommitTimeout"},
 		{Config{URL: url, MaxConns: 2, MinConns: 3}, "MinConns"},
 		{Config{URL: "not a url"}, ""},
 	} {
@@ -228,6 +226,16 @@ func TestOpenRejectsBadConfig(t *testing.T) {
 		if active.Load() != nil {
 			t.Fatalf("配置有误时不应该打开连接池")
 		}
+	}
+}
+
+// TestNegativeConfigMeansUnset 负数当没配置，尤其是 CommitTimeout：不能让 COMMIT 一发出去就超时。
+func TestNegativeConfigMeansUnset(t *testing.T) {
+	reopen(t, func(c *Config) {
+		c.MaxConns, c.MinConns, c.CommitTimeout, c.TransactionTimeout = -1, -1, -time.Second, -time.Second
+	})
+	if err := WithTx(t.Context(), func(context.Context) error { return nil }); err != nil {
+		t.Fatal(err)
 	}
 }
 

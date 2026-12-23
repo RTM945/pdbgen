@@ -79,24 +79,19 @@ func at(schema *readxml.Schema, line int) string {
 func generateAll(schema *readxml.Schema) (map[string][]byte, error) {
 	errs := checkTables(schema)
 	files := make(map[string][]byte, len(schema.Tables))
-	tables := make(map[string]readxml.Table, len(schema.Tables)) // 文件名 → 表，报重名用
 	for _, table := range schema.Tables {
 		data, err := generateTable(schema, table)
 		if err != nil {
 			errs = append(errs, err.Error())
 			continue
 		}
-		name := fileName(table.Name)
-		files[name], tables[name] = data, table
+		files[fileName(table.Name)] = data
 	}
 	data, err := generateDBName(schema)
 	if err != nil {
 		errs = append(errs, err.Error())
 	}
 	files[dbNameFile] = data
-	if len(errs) == 0 {
-		errs = checkDeclarations(schema, files, tables)
-	}
 	if len(errs) > 0 {
 		return nil, errors.New(strings.Join(errs, "\n"))
 	}
@@ -255,7 +250,7 @@ func validTableName(name string) bool {
 	return name != ""
 }
 
-// checkTables 检查跨表的约束：表名合法、不重复，生成的文件名在所有平台都会编译；一个 bean 只能映射一张表——
+// checkTables 检查跨表的约束：表名合法、不重复；一个 bean 只能映射一张表——
 // 生成的类型和表一一对应，身份表按表名区分记录。
 func checkTables(schema *readxml.Schema) []string {
 	var errs []string
@@ -275,10 +270,6 @@ func checkTables(schema *readxml.Schema) []string {
 			continue
 		}
 		tables[t.Name] = t
-		if name := fileName(t.Name); !buildsEverywhere(name) {
-			errs = append(errs, at(schema, t.Line)+fmt.Sprintf(
-				"table %q: 生成的文件 %s 会被 Go 当成只在部分平台编译的文件（_linux、_amd64 这类后缀），换个表名", t.Name, name))
-		}
 		typeName := readxml.PascalCase(t.Bean)
 		if other, ok := types[typeName]; ok {
 			errs = append(errs, at(schema, t.Line)+fmt.Sprintf(

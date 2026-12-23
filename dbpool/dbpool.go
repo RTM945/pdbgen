@@ -1,7 +1,6 @@
 package dbpool
 
 import (
-	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -45,7 +44,7 @@ var (
 	ErrCommitUnknown = errors.New("dbpool: commit outcome unknown")
 )
 
-// Config 是连接池和事务的运行时参数。零值的字段用默认值：连接池的各项沿用 pgx 的默认值
+// Config 是连接池和事务的运行时参数。零值（和负数）的字段用默认值：连接池的各项沿用 pgx 的默认值
 // （URL 里的 pool_max_conns 等参数照常生效），超时为 0 表示不设。pdb.xml 里的写法见 SchemaConfig。
 type Config struct {
 	URL string // PostgreSQL 连接串
@@ -109,28 +108,8 @@ func SchemaConfig(s *readxml.Schema) Config {
 	}
 }
 
-// poolConfig 把 Config 叠到 URL 解析出来的 pgx 配置上：只覆盖非零的字段。
+// poolConfig 把 Config 叠到 URL 解析出来的 pgx 配置上：只覆盖大于 0 的字段。
 func (c Config) poolConfig() (*pgxpool.Config, error) {
-	for _, f := range []struct {
-		name     string
-		negative bool
-	}{
-		{"MaxConns", c.MaxConns < 0},
-		{"MinConns", c.MinConns < 0},
-		{"MaxConnLifetime", c.MaxConnLifetime < 0},
-		{"MaxConnIdleTime", c.MaxConnIdleTime < 0},
-		{"HealthCheckPeriod", c.HealthCheckPeriod < 0},
-		{"StatementTimeout", c.StatementTimeout < 0},
-		{"IdleInTransactionSessionTimeout", c.IdleInTransactionSessionTimeout < 0},
-		{"LockTimeout", c.LockTimeout < 0},
-		{"TransactionTimeout", c.TransactionTimeout < 0},
-		{"ServerTransactionTimeout", c.ServerTransactionTimeout < 0},
-		{"CommitTimeout", c.CommitTimeout < 0},
-	} {
-		if f.negative {
-			return nil, fmt.Errorf("dbpool: Config.%s must not be negative", f.name)
-		}
-	}
 	if c.ServerTransactionTimeout > 0 && c.TransactionTimeout > 0 && c.ServerTransactionTimeout <= c.TransactionTimeout {
 		return nil, fmt.Errorf("dbpool: ServerTransactionTimeout %v must be greater than TransactionTimeout %v",
 			c.ServerTransactionTimeout, c.TransactionTimeout)
@@ -192,7 +171,10 @@ func New(ctx context.Context, cfg Config) (*DB, error) {
 		name:          cfg.Name,
 		beginSQL:      buildBeginSQL(cfg.StatementTimeout, cfg.IdleInTransactionSessionTimeout, cfg.LockTimeout, cfg.ServerTransactionTimeout),
 		budget:        cfg.TransactionTimeout,
-		commitTimeout: cmp.Or(cfg.CommitTimeout, defaultCommitTimeout),
+		commitTimeout: cfg.CommitTimeout,
+	}
+	if d.commitTimeout <= 0 {
+		d.commitTimeout = defaultCommitTimeout
 	}
 	if cfg.ShowSQL {
 		pc.ConnConfig.Tracer = sqlTracer{beginSQL: d.beginSQL}

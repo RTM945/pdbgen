@@ -82,9 +82,9 @@ type Ordered[R Flusher] struct {
 }
 
 // Desc 改成倒序：ORDER BY <列> DESC, <主键> DESC。
-func (o Ordered[R]) Desc() Descending[R] {
+func (o Ordered[R]) Desc() Ordered[R] {
 	o.desc = true
-	return Descending[R]{o}
+	return o
 }
 
 // Limit 最多返回 n 行（LIMIT n），n 必须大于 0。之后只能 List。
@@ -101,18 +101,6 @@ func (o Ordered[R]) First() R {
 	}
 	return zero
 }
-
-// Descending 是 Desc 之后的查询。
-type Descending[R Flusher] struct{ o Ordered[R] }
-
-// Limit 同 Ordered.Limit。
-func (d Descending[R]) Limit(n int) Limited[R] { return d.o.Limit(n) }
-
-// List 同 Ordered.List。
-func (d Descending[R]) List() []R { return d.o.List() }
-
-// First 同 Ordered.First。
-func (d Descending[R]) First() R { return d.o.First() }
 
 // Limited 是 Limit 之后的查询，只能 List：First 自己就是 LIMIT 1。
 type Limited[R Flusher] struct {

@@ -53,7 +53,7 @@ func TestSelectQuery(t *testing.T) {
 					o := s.OrderBy(`"seq"`, 2)
 					dir := ""
 					if desc {
-						o, dir = o.Desc().o, " DESC"
+						o, dir = o.Desc(), " DESC"
 					}
 					want += ` ORDER BY "seq"` + dir + `, "id"` + dir
 					if limit > 0 {
@@ -86,7 +86,7 @@ func TestSelectQueryWithoutEquality(t *testing.T) {
 	}{
 		{sel().OrderBy(`"id"`, 0), 0, selectTestHead + ` ORDER BY "id"`, nil},
 		{sel().Where(`"id"`, 0, ">", int64(5)).OrderBy(`"id"`, 0), 3, selectTestHead + ` WHERE "id" > $1 ORDER BY "id" LIMIT $2`, []any{int64(5), 3}},
-		{sel().OrderBy(`"id"`, 0).Desc().o, 1, selectTestHead + ` ORDER BY "id" DESC LIMIT $1`, []any{1}},
+		{sel().OrderBy(`"id"`, 0).Desc(), 1, selectTestHead + ` ORDER BY "id" DESC LIMIT $1`, []any{1}},
 		{sel().Where(`"uid"`, 1, "<=", int64(9)).OrderBy(`"uid"`, 1), 0, selectTestHead + ` WHERE "uid" <= $1 ORDER BY "uid", "id"`, []any{int64(9)}},
 	}
 	for _, tc := range cases {
