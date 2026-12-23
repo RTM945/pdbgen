@@ -6,7 +6,7 @@
 - 业务只调 `SetXxx`，提交前只把改过的列合并成一个 Batch 发出；
 - 同一个事务里同一行只有一个对象，失败时内存里的对象恢复成从库里读到的样子；
 - `AfterCommit` / `AfterRollback` 在结果确定之后执行，发包不会早于提交（不保证送达，见 design.md 3.2）；
-- 用错了当场失败：事务外改实体、改已经删除的实体、不持锁改别的玩家的行、嵌套事务、`pdb.xml` 写错的属性。
+- 用错了当场失败：事务外改实体、改按值拷贝出来的实体、改已经删除的实体、不持锁改别的玩家的行、嵌套事务、`pdb.xml` 写错的属性。
 
 ```go
 schema, err := readxml.LoadSchema("pdb.xml")
@@ -121,7 +121,7 @@ go run ./gen/ddl -schema new.xml -base old.xml > ddl.sql   # 不连库：old.xml
 go run ./gen/ddl -schema ./internal/example/pdb.xml -base empty > ddl.sql   # 不连库：完整的建表语句
 ```
 
-对线上的库执行前先 `SET lock_timeout = '3s';`，大表的索引改成 `CREATE INDEX CONCURRENTLY` 单独建，见 [docs/design.md](docs/design.md) 第 4 节。
+用 `psql -v ON_ERROR_STOP=1 -f ddl.sql` 执行，不加这个参数时失败了退出码也是 0。对线上的库执行前先 `SET lock_timeout = '3s';`，大表的索引改成 `CREATE INDEX CONCURRENTLY` 单独建，见 [docs/design.md](docs/design.md) 第 4 节。
 
 在用 pdbgen 的项目里，把两个生成器登记成工具，版本跟着 go.mod 走：
 
