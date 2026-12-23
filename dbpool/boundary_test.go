@@ -78,8 +78,8 @@ func TestSQLErrorIsReturned(t *testing.T) {
 
 	var err error
 	msg := catchPanic(t, func() {
-		err = Procedure(t.Context(), ProcedureOptions{Timeout: 50 * time.Millisecond}, func(ctx context.Context) error {
-			<-ctx.Done() // 业务太慢，预算到期
+		err = Procedure(t.Context(), ProcedureOptions{Timeout: 500 * time.Millisecond}, func(ctx context.Context) error {
+			<-ctx.Done() // 业务太慢，预算到期。预算要够 BEGIN 用：BEGIN 就超时的话，错误里没有查询语句
 			ptable.UserRedEnvelopeTable.GetById(ctx, 1)
 			t.Error("查询出错之后不应该继续执行")
 			return nil
