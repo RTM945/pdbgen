@@ -67,34 +67,37 @@ func (t *sqlTx) beginLocked(ctx context.Context, beginSQL string, lock LockSpec)
 
 // control 执行事务控制语句：算一次交互，不算业务的 SQL。
 func (t *sqlTx) control(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error) {
-	return t.use(0).Exec(ctx, sql, args...)
+	return t.call().Exec(ctx, sql, args...)
 }
 
-// use 记一次带 statements 条业务 SQL 的交互，返回连接。
-func (t *sqlTx) use(statements int) *pgxpool.Conn {
+// call 记一次交互，返回发 SQL 用的连接。
+func (t *sqlTx) call() *pgxpool.Conn {
 	if t.conn == nil {
 		// 连接已经是别的请求的了
 		panic("pdbgen: the transaction has ended; do not keep the result of dbctx.SQLTxFromCtx")
 	}
 	t.calls++
-	t.statements += statements
 	return t.conn
 }
 
 func (t *sqlTx) Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error) {
-	return t.use(1).Exec(ctx, sql, args...)
+	t.statements++
+	return t.call().Exec(ctx, sql, args...)
 }
 
 func (t *sqlTx) Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error) {
-	return t.use(1).Query(ctx, sql, args...)
+	t.statements++
+	return t.call().Query(ctx, sql, args...)
 }
 
 func (t *sqlTx) QueryRow(ctx context.Context, sql string, args ...any) pgx.Row {
-	return t.use(1).QueryRow(ctx, sql, args...)
+	t.statements++
+	return t.call().QueryRow(ctx, sql, args...)
 }
 
 func (t *sqlTx) SendBatch(ctx context.Context, b *pgx.Batch) pgx.BatchResults {
-	return t.use(b.Len()).SendBatch(ctx, b)
+	t.statements += b.Len()
+	return t.call().SendBatch(ctx, b)
 }
 
 // Commit 发 COMMIT 并把连接还回池。事务之前已经出错时 PostgreSQL 把 COMMIT 当成 ROLLBACK，返回 pgx.ErrTxCommitRollback。
