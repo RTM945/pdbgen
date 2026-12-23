@@ -216,7 +216,7 @@ func TestLockWaitSeesLatest(t *testing.T) {
 	for range 20 {
 		wg.Go(func() {
 			if err := withUID(t.Context(), uid, func(ctx context.Context) error {
-				m := ptable.UserMailTable.GetById(ctx, ids[0])
+				m := ptable.UserMailTable.ListByIds(ctx, ids[:1])[0]
 				m.SetState(m.State() + 1)
 				return nil
 			}); err != nil {

@@ -193,6 +193,13 @@ func scan{{ .TypeName }}(s dbctx.Scanner) (*{{ .TypeName }}, error) {
 }
 {{ template "queries" . }}
 {{- template "selects" . }}
+// ListBy{{ .PK.MethodName }}s 按一组主键查，按主键从小到大返回，只花一次往返。重复的主键只算一个，没有的、本事务里删除了的
+// 不在结果里。和 GetBy{{ .PK.MethodName }} 一样先查缓存，本事务里读过的行不再查库；全都读过、或者一个主键都没给时不访问数据库。
+func (t {{ .ReceiverName }}) ListBy{{ .PK.MethodName }}s(ctx context.Context, {{ .PK.Name }}s []int64) []*{{ .TypeName }} {
+	const query = "SELECT " + selectColumns{{ .TypeName }} + " FROM {{ .SQLTable }} WHERE {{ .PK.Column }} = ANY($1)"
+	return dbctx.QueryByIDs(ctx, dbctx.ReaderFromCtx(ctx, DBName), "{{ .TableName }}", query, scan{{ .TypeName }}, {{ .PK.Name }}s)
+}
+
 // DeleteBy{{ .PK.MethodName }} 按主键标记删除，提交前 flush 成 DELETE；找不到返回 false。
 func (t {{ .ReceiverName }}) DeleteBy{{ .PK.MethodName }}(ctx context.Context, {{ .PK.Name }} int64) bool {
 	o := t.GetBy{{ .PK.MethodName }}(ctx, {{ .PK.Name }})
@@ -281,10 +288,18 @@ func (t {{ $.ReceiverName }}) {{ .Func }}(ctx context.Context, q dbctx.Querier{{
 {{- if .PartitionArgs }}
 	dbctx.CheckPartitionRange("{{ $.TableName }}", {{ .PartitionArgs }})
 {{- end }}
+{{- if .BatchArg }}
+	if len({{ .BatchArg }}) == 0 {
+		return nil
+	}
+{{- end }}
 	const query = "SELECT " + selectColumns{{ $.TypeName }} + " FROM {{ $.SQLTable }} WHERE {{ .Where }}"
 	return dbctx.Query{{ if .IsList }}List{{ else }}One{{ end }}(ctx, q, query, scan{{ $.TypeName }}{{ if .Args }}, {{ .Args }}{{ end }})
 }
 {{ if .IsList }}
+{{- if .BatchArg }}
+// List{{ .Suffix }} 一次查 {{ .BatchArg }} 里的每一个值，只花一次往返。顺序不定，没有的行不在结果里；{{ .BatchArg }} 为空时不访问数据库。
+{{- end }}
 func (t {{ $.ReceiverName }}) List{{ .Suffix }}(ctx context.Context{{ if .Params }}, {{ .Params }}{{ end }}) []*{{ $.TypeName }} {
 	return t.{{ .Func }}(ctx, dbctx.ReaderFromCtx(ctx, DBName){{ if .Args }}, {{ .Args }}{{ end }})
 }

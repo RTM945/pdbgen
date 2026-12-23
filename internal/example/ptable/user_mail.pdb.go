@@ -311,6 +311,20 @@ func (t mail) ListByUidConfId(ctx context.Context, uid int64, confId int32) []*M
 	return t.queryUidConfId(ctx, dbctx.ReaderFromCtx(ctx, DBName), uid, confId)
 }
 
+func (t mail) queryUidConfIds(ctx context.Context, q dbctx.Querier, uid int64, confIds []int32) []*Mail {
+	dbctx.CheckPredicate(ctx, "user_mail", dirtyMailUid|dirtyMailConfId)
+	if len(confIds) == 0 {
+		return nil
+	}
+	const query = "SELECT " + selectColumnsMail + " FROM \"public\".\"user_mail\" WHERE \"uid\" = $1 AND \"conf_id\" = ANY($2)"
+	return dbctx.QueryList(ctx, q, query, scanMail, uid, confIds)
+}
+
+// ListByUidConfIds 一次查 confIds 里的每一个值，只花一次往返。顺序不定，没有的行不在结果里；confIds 为空时不访问数据库。
+func (t mail) ListByUidConfIds(ctx context.Context, uid int64, confIds []int32) []*Mail {
+	return t.queryUidConfIds(ctx, dbctx.ReaderFromCtx(ctx, DBName), uid, confIds)
+}
+
 // selectTableMail 是 Select 链用的表信息。
 var selectTableMail = dbctx.SelectTable[*Mail]{
 	Table:  "user_mail",
@@ -423,6 +437,13 @@ type MailSelectByUidAndConfId struct{ s dbctx.Select[*Mail] }
 // OrderByConfId 按 conf_id 排序。
 func (s MailSelectByUidAndConfId) OrderByConfId() dbctx.Ordered[*Mail] {
 	return s.s.OrderBy("\"conf_id\"", dirtyMailConfId)
+}
+
+// ListByIds 按一组主键查，按主键从小到大返回，只花一次往返。重复的主键只算一个，没有的、本事务里删除了的
+// 不在结果里。和 GetById 一样先查缓存，本事务里读过的行不再查库；全都读过、或者一个主键都没给时不访问数据库。
+func (t mail) ListByIds(ctx context.Context, ids []int64) []*Mail {
+	const query = "SELECT " + selectColumnsMail + " FROM \"public\".\"user_mail\" WHERE \"id\" = ANY($1)"
+	return dbctx.QueryByIDs(ctx, dbctx.ReaderFromCtx(ctx, DBName), "user_mail", query, scanMail, ids)
 }
 
 // DeleteById 按主键标记删除，提交前 flush 成 DELETE；找不到返回 false。

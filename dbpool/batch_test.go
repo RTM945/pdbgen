@@ -14,7 +14,7 @@ import (
 	"pdbgen/internal/example/ptable"
 )
 
-// 普通表的 InsertAll：少花往返，其他和逐个调用一样。
+// 普通表的 InsertAll、ListByIds、ListByUidConfIds：少花往返，其他和逐个调用一样。
 
 // calls 返回 fn 在一次提交成功的 Procedure 里和数据库交互了几次，不含 BEGIN 和 COMMIT。
 func calls(t *testing.T, uid int64, fn func(ctx context.Context)) uint64 {
@@ -184,5 +184,166 @@ func TestInsertAllRollback(t *testing.T) {
 	})
 	if err == nil || rows() != 3 {
 		t.Fatalf("插入失败的事务不应该提交，实际 err=%v，%d 行", err, rows())
+	}
+}
+
+// TestInsertAllNeedsLock 插入不看锁（和 Insert 一样），插入后的对象是本事务新建的，可以改；提交后再查，没有锁就只读。
+func TestInsertAllNeedsLock(t *testing.T) {
+	setupTestDB(t)
+	uid := time.Now().UnixNano()
+	seedMails(t, uid)
+	mails := newMails(uid, 2)
+	if err := WithTx(t.Context(), func(ctx context.Context) error {
+		ptable.UserMailTable.InsertAll(ctx, mails)
+		mails[0].SetState(1)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for _, list := range map[string]func(ctx context.Context) []*ptable.Mail{
+		"ListByIds": func(ctx context.Context) []*ptable.Mail { return ptable.UserMailTable.ListByIds(ctx, mailIDs(mails)) },
+		"ListByUidConfIds": func(ctx context.Context) []*ptable.Mail {
+			return ptable.UserMailTable.ListByUidConfIds(ctx, uid, []int32{1000})
+		},
+	} {
+		mustPanic(t, "lock", func() {
+			_ = withUID(t.Context(), uid+1, func(ctx context.Context) error { list(ctx)[0].SetState(2); return nil })
+		})
+	}
+}
+
+func TestListByIds(t *testing.T) {
+	setupTestDB(t)
+	uid := time.Now().UnixNano()
+	ids := seedMails(t, uid)
+
+	t.Run("缓存和库各一部分", func(t *testing.T) {
+		got := calls(t, uid, func(ctx context.Context) {
+			changed := ptable.UserMailTable.GetById(ctx, ids[3])
+			changed.SetState(5)
+			ptable.UserMailTable.DeleteById(ctx, ids[2])
+			added := newMails(uid, 1)[0]
+			ptable.UserMailTable.Insert(ctx, added)
+
+			ask := []int64{added.Id(), ids[3], ids[1], ids[2], ids[1], -1, 0}
+			list := ptable.UserMailTable.ListByIds(ctx, ask)
+			if want := []int64{ids[1], ids[3], added.Id()}; !slices.Equal(mailIDs(list), want) {
+				t.Fatalf("期望 %v，实际 %v", want, mailIDs(list))
+			}
+			if list[1] != changed || list[1].State() != 5 || list[2] != added {
+				t.Error("本事务里已有的对象应该原样返回，带着没落库的修改")
+			}
+			if ask[0] != added.Id() {
+				t.Error("不能改调用方的切片")
+			}
+			if again := ptable.UserMailTable.ListByIds(ctx, ids[1:4]); len(again) != 2 || again[0] != list[0] {
+				t.Error("再查应该是同样的对象")
+			}
+			if ptable.UserMailTable.ListByIds(ctx, nil) != nil {
+				t.Error("没给主键应该返回空")
+			}
+			list[0].SetState(6)
+		})
+		if got != 5 { // GetById、DeleteById 里的查询、Insert、第一次 ListByIds、flush
+			t.Errorf("应该交互 5 次，实际 %d", got)
+		}
+		if n := countMails(t, "(id, state) IN (($1, 6), ($2, 5)) OR id = $3", ids[1], ids[3], ids[2]); n != 2 {
+			t.Errorf("修改和删除应该都落库，符合的有 %d 行", n)
+		}
+	})
+
+	t.Run("Query 里只读", func(t *testing.T) {
+		if err := Query(t.Context(), func(ctx context.Context) error {
+			list := ptable.UserMailTable.ListByIds(ctx, ids[5:8])
+			if !slices.Equal(mailIDs(list), ids[5:8]) {
+				t.Errorf("期望 %v，实际 %v", ids[5:8], mailIDs(list))
+			}
+			if catchPanic(t, func() { list[0].SetState(1) }) == "" {
+				t.Error("Query 里查出来的应该只读")
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	})
+}
+
+func TestListByUidConfIds(t *testing.T) {
+	setupTestDB(t)
+	uid := time.Now().UnixNano()
+	ids := seedMails(t, uid)
+	seedMails(t, uid+1) // 别人的，不能查出来
+
+	got := calls(t, uid, func(ctx context.Context) {
+		first := ptable.UserMailTable.GetById(ctx, ids[0])
+		first.SetState(4) // state 不是查询条件，可以改了再查
+		ptable.UserMailTable.DeleteById(ctx, ids[1])
+		list := ptable.UserMailTable.ListByUidConfIds(ctx, uid, []int32{1000, 1001, 1002, 1002, 9999})
+		slices.SortFunc(list, func(a, b *ptable.Mail) int { return int(a.ConfId() - b.ConfId()) })
+		if !slices.Equal(mailIDs(list), []int64{ids[0], ids[2]}) {
+			t.Fatalf("期望 %v，实际 %v", []int64{ids[0], ids[2]}, mailIDs(list))
+		}
+		if list[0] != first {
+			t.Error("同一行应该是同一个对象")
+		}
+		if ptable.UserMailTable.ListByUidConfIds(ctx, uid, nil) != nil {
+			t.Error("空切片应该返回空")
+		}
+	})
+	if got != 4 { // GetById、DeleteById 里的查询、批量查询、flush
+		t.Errorf("应该交互 4 次，实际 %d", got)
+	}
+
+	mustPanic(t, "unsaved changes", func() {
+		_ = withUID(t.Context(), uid, func(ctx context.Context) error {
+			ptable.UserMailTable.GetById(ctx, ids[0]).SetConfId(9999)
+			ptable.UserMailTable.ListByUidConfIds(ctx, uid, []int32{9999})
+			return nil
+		})
+	})
+}
+
+// TestListSeesConcurrentChange 批量查询和其他查询一样处理别的事务的修改：本事务改过的行返回 ErrRowChanged，没改过的换成新值。
+func TestListSeesConcurrentChange(t *testing.T) {
+	setupTestDB(t)
+	uid := time.Now().UnixNano()
+	ids := seedMails(t, uid)
+	for _, dirty := range []bool{false, true} {
+		err := withUID(t.Context(), uid, func(ctx context.Context) error {
+			m := ptable.UserMailTable.GetById(ctx, ids[0])
+			if dirty {
+				m.SetReceiveAt(1)
+			}
+			execOutside(t, `UPDATE public.user_mail SET state = state + 1 WHERE id = $1`, ids[0])
+			old := m.State()
+			ptable.UserMailTable.ListByUidConfIds(ctx, uid, []int32{1000})
+			if m.State() != old+1 {
+				t.Errorf("应该换成新值 %d，实际 %d", old+1, m.State())
+			}
+			return nil
+		})
+		if errors.Is(err, ErrRowChanged) != dirty {
+			t.Errorf("dirty=%v: err=%v", dirty, err)
+		}
+	}
+}
+
+// TestBatchArgTypes batch 的最后一列可以是的每种类型，切片都能当 ANY 的参数。
+func TestBatchArgTypes(t *testing.T) {
+	setupTestDB(t)
+	for expr, arg := range map[string]any{
+		"CAST(5 AS smallint)":           []int16{4, 5},
+		"CAST(6 AS smallint)":           []int8{5, 6},
+		"CAST(5 AS integer)":            []int32{4, 5},
+		"CAST(5 AS bigint)":             []int64{4, 5},
+		"CAST('b' AS text)":             []string{"a'\\\"{}", "b"},
+		"CAST(true AS boolean)":         []bool{true},
+		"CAST(1.5 AS real)":             []float32{1.5},
+		"CAST(1.5 AS double precision)": []float64{1.5},
+	} {
+		var ok bool
+		if err := active.Load().pool.QueryRow(t.Context(), "SELECT "+expr+" = ANY($1)", arg).Scan(&ok); err != nil || !ok {
+			t.Errorf("%s = ANY(%T): %v %v", expr, arg, ok, err)
+		}
 	}
 }

@@ -185,6 +185,13 @@ func rttScenes() []rttScene {
 			}
 		}})
 	}
+	for _, n := range []int{5, 10, 20, 50} {
+		scenes = append(scenes, rttScene{fmt.Sprintf("ListByIds读%d行再改", n), 4, tryLock, nil, func(ctx context.Context, _ int64, ids []int64) {
+			for _, m := range ptable.UserMailTable.ListByIds(ctx, ids[:n]) {
+				m.SetState(m.State() + 1)
+			}
+		}})
+	}
 	for _, n := range []int{1, 10, 20, 100, 1000} {
 		scenes = append(scenes, rttScene{fmt.Sprintf("InsertAll插入%d行", n), 3, tryLock, errUndo, func(ctx context.Context, uid int64, _ []int64) {
 			ptable.UserMailTable.InsertAll(ctx, newMails(uid, n))

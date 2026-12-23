@@ -148,6 +148,27 @@ func TestGenerateTableSelect(t *testing.T) {
 }
 
 // TestBuildTableGenRejects 框架不支持的写法在生成阶段直接报错，而不是生成出编不过或跑不对的代码。
+// TestGenerateTableBatch batch="true" 多生成一个最后一列给一组值的查询，其他查询不变；不写就没有。
+func TestGenerateTableBatch(t *testing.T) {
+	vars := []readxml.Variable{{Name: "uid", Type: "int64"}, {Name: "confId", Type: "int32"}, {Name: "code", Type: "string"}}
+	src := generate(t, probeSchema(vars, readxml.Index{Variable: "uid,confId", Batch: true}, readxml.Index{Variable: "code", Unique: true, Batch: true}))
+	mustContain(t, src,
+		"func (t probe) ListByUidConfId(ctx context.Context, uid int64, confId int32) []*Probe {",
+		"func (t probe) ListByUidConfIds(ctx context.Context, uid int64, confIds []int32) []*Probe {",
+		`WHERE \"uid\" = $1 AND \"conf_id\" = ANY($2)"`,
+		"func (t probe) GetByCode(ctx context.Context, code string) *Probe {",
+		"func (t probe) ListByCodes(ctx context.Context, codes []string) []*Probe {",
+		`WHERE \"code\" = ANY($1)"`,
+		"func (t probe) ListByIds(ctx context.Context, ids []int64) []*Probe {", // 主键的总是有
+	)
+	if n := strings.Count(src, `dbctx.CheckPredicate(ctx, "probe", dirtyProbeUid|dirtyProbeConfId)`); n != 2 {
+		t.Errorf("批量查询也要检查条件列有没有未落库的修改，实际 %d 处", n)
+	}
+	if src := generate(t, probeSchema(vars, readxml.Index{Variable: "uid,confId"})); strings.Contains(src, "ConfIds") {
+		t.Errorf("没写 batch 不应该生成:\n%s", src)
+	}
+}
+
 func TestBuildTableGenRejects(t *testing.T) {
 	str := readxml.Variable{Name: "name", Type: "string"}
 	flag := readxml.Variable{Name: "on", Type: "bool"}
@@ -201,6 +222,10 @@ func TestBuildTableGenRejects(t *testing.T) {
 		{"Select 入口方法名重复", probeSchema([]readxml.Variable{
 			{Name: "uid", Type: "int64"}, {Name: "x", Type: "int64"}, {Name: "y", Type: "int64"}, {Name: "z", Type: "int64"}, {Name: "uidX", Type: "int64"},
 		}, readxml.Index{Variable: "uid, x, y"}, readxml.Index{Variable: "uidX, z"}), "SelectByUidX"},
+		{"部分索引带 batch", probeSchema([]readxml.Variable{str, flag},
+			readxml.Index{Variable: "name", Where: "on=true", Method: "On", Batch: true}), "not supported on a partial index"},
+		{"batch 的方法名和别的索引重复", probeSchema([]readxml.Variable{{Name: "code", Type: "string"}, {Name: "codes", Type: "string"}},
+			readxml.Index{Variable: "code", Batch: true}, readxml.Index{Variable: "codes"}), "is declared twice"},
 		{"和导入的包同名", probeSchema([]readxml.Variable{{Name: "dbctx", Type: "int64"}}), "is used inside the generated code"},
 		{"bean 是 Go 关键字", withBean(probeSchema([]readxml.Variable{str}), "type"), `internal type name "type"`},
 		{"bean 是内置类型", withBean(probeSchema([]readxml.Variable{str}), "String"), `internal type name "string"`},

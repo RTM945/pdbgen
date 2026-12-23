@@ -1,10 +1,12 @@
 package dbctx
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"math/bits"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -300,6 +302,27 @@ func QueryList[T Flusher](ctx context.Context, q Querier, query string, scan fun
 	if err := rows.Err(); err != nil {
 		fail(query, err)
 	}
+	return result
+}
+
+// QueryByIDs 按一组主键查，按主键从小到大返回；ids 里重复的只算一个，没有的、本事务里删除了的不在结果里。
+// 和 GetById 一样先查身份表，只有本事务还没读过的才发 SQL（query 的 $1 是主键数组）。
+func QueryByIDs[T Flusher](ctx context.Context, q Querier, table, query string, scan func(Scanner) (T, error), ids []int64) []T {
+	var result []T
+	missing := slices.Compact(slices.Sorted(slices.Values(ids)))
+	if txn, ok := TransactionFromCtxOptional(ctx); ok {
+		missing = slices.DeleteFunc(missing, func(id int64) bool {
+			rec, ok := txn.GetCachedRecord(table, id)
+			if ok && !rec.IsDeleted() {
+				result = append(result, rec.(T))
+			}
+			return ok
+		})
+	}
+	if len(missing) > 0 {
+		result = append(result, QueryList(ctx, q, query, scan, missing)...)
+	}
+	slices.SortFunc(result, func(a, b T) int { return cmp.Compare(a.Identity(), b.Identity()) })
 	return result
 }
 

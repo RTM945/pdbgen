@@ -125,6 +125,7 @@ type queryMethod struct {
 	Where         string
 	Columns       string // 条件里可更新列的 dirty 位，给 CheckPredicate；只有主键时为空
 	PartitionArgs string // 分区表：分区列的范围，给 CheckPartitionRange；普通表为空
+	BatchArg      string // 最后一列给一组值（= ANY）的查询：那个切片参数的名字；其他查询为空
 	IsList        bool
 	IsPrimaryKey  bool
 }
@@ -452,6 +453,13 @@ func buildTableGen(schema *readxml.Schema, table readxml.Table) (tableGen, error
 			}
 		}
 		gen.QueryMethods = append(gen.QueryMethods, gen.newQuery(indexFields, conds, index.Unique, index.Method))
+		if index.Batch {
+			if conds != nil || gen.Partition != nil {
+				fail(index.Line, "index (%s): batch=\"true\" is not supported on a partial index (where) or a partitioned table", key)
+			} else {
+				gen.QueryMethods = append(gen.QueryMethods, gen.newBatchQuery(indexFields))
+			}
+		}
 		if conds == nil {
 			addSelect(index.Line, key, indexFields)
 		}
@@ -500,6 +508,19 @@ func (gen *tableGen) newQuery(fields []field, conds []readxml.Condition, unique 
 	}
 	q.Where = strings.Join(where, " AND ")
 	q.Columns = strings.Join(columns, " | ")
+	return q
+}
+
+// newBatchQuery 生成最后一列给一组值的查询，名字是最后一列加 s：ListByUidConfIds(ctx, uid, confIds)。
+func (gen *tableGen) newBatchQuery(fields []field) queryMethod {
+	fields = slices.Clone(fields)
+	last := &fields[len(fields)-1]
+	q := gen.newQuery(fields, nil, false, "")
+	eq := fmt.Sprintf("%s = $%d", last.Column, len(fields))
+	q.Where = strings.TrimSuffix(q.Where, eq) + fmt.Sprintf("%s = ANY($%d)", last.Column, len(fields))
+	last.Name, last.MethodName, last.GoType = last.Name+"s", last.MethodName+"s", "[]"+last.GoType
+	named := gen.newQuery(fields, nil, false, "")
+	q.Suffix, q.Func, q.Params, q.Args, q.BatchArg = named.Suffix, named.Func, named.Params, named.Args, last.Name
 	return q
 }
 

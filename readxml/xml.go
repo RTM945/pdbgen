@@ -110,7 +110,9 @@ type Index struct {
 	// Name 是索引的名字，空表示 idx_<表名>_<列名>（部分索引是 idx_<表名>_where_<method>）。只有 genddl 用：
 	// 拼出来的名字超过 PostgreSQL 的 63 字节时，用它起一个短的。
 	Name string
-	Line int
+	// Batch 另外生成一个最后一列给一组值的查询（= ANY）：uid,confId 是 ListByUidConfIds(ctx, uid, confIds)。只有 genbean 用。
+	Batch bool
+	Line  int
 }
 
 // Condition 是部分索引 where 里的一个条件：列 = 常量。

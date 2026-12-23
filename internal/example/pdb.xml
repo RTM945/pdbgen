@@ -67,7 +67,8 @@
          两样都不写时 genbean 报错。见 docs/design.md 2.8 -->
     <table name="user_mail" bean="Mail" lock="uid">
         <primaryKey variable="id" autoIncrement="true"/>
-        <index variable="uid,confId" unique="false"/>
+        <!-- batch="true" 另外生成 ListByUidConfIds(ctx, uid, confIds)：一次查一组 confId，不用在循环里逐个查 -->
+        <index variable="uid,confId" unique="false" batch="true"/>
     </table>
 
     <bean name="GMMail">

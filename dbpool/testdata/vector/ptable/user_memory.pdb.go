@@ -282,6 +282,13 @@ func (s UserMemorySelectAndUid) OrderByUid() dbctx.Ordered[*UserMemory] {
 	return s.s.OrderBy("\"uid\"", dirtyUserMemoryUid)
 }
 
+// ListByIds 按一组主键查，按主键从小到大返回，只花一次往返。重复的主键只算一个，没有的、本事务里删除了的
+// 不在结果里。和 GetById 一样先查缓存，本事务里读过的行不再查库；全都读过、或者一个主键都没给时不访问数据库。
+func (t userMemory) ListByIds(ctx context.Context, ids []int64) []*UserMemory {
+	const query = "SELECT " + selectColumnsUserMemory + " FROM \"pdbgen_vector_test\".\"user_memory\" WHERE \"id\" = ANY($1)"
+	return dbctx.QueryByIDs(ctx, dbctx.ReaderFromCtx(ctx, DBName), "user_memory", query, scanUserMemory, ids)
+}
+
 // DeleteById 按主键标记删除，提交前 flush 成 DELETE；找不到返回 false。
 func (t userMemory) DeleteById(ctx context.Context, id int64) bool {
 	o := t.GetById(ctx, id)

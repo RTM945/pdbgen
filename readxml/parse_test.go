@@ -39,7 +39,7 @@ const validTable = `
   </bean>
   <table name="probe" bean="Probe">
     <primaryKey variable="id" autoIncrement="true" start="1000"/>
-    <index variable="uid" unique="true"/>
+    <index variable="uid" unique="true" batch="true"/>
   </table>
 `
 
@@ -57,7 +57,7 @@ func TestParseSchemaValid(t *testing.T) {
 	}
 	pk := s.Tables[0].PrimaryKey
 	if s.PoolMaxConns != 8 || !s.ShowSQL || pk.Variable != "id" || !pk.AutoIncrement || pk.Start != 1000 ||
-		!s.Tables[0].Indexes[0].Unique || s.Beans[0].Line != 4 || s.Beans[0].Variables[0].Line != 5 {
+		!s.Tables[0].Indexes[0].Unique || !s.Tables[0].Indexes[0].Batch || s.Beans[0].Line != 4 || s.Beans[0].Variables[0].Line != 5 {
 		t.Fatalf("没读对: %+v / %+v / %+v", s, s.Tables[0], s.Beans[0])
 	}
 }

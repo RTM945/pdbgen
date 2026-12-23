@@ -294,6 +294,13 @@ func (s UserSelectAndId) OrderById() dbctx.Ordered[*User] {
 	return s.s.OrderBy("\"id\"", 0)
 }
 
+// ListByIds 按一组主键查，按主键从小到大返回，只花一次往返。重复的主键只算一个，没有的、本事务里删除了的
+// 不在结果里。和 GetById 一样先查缓存，本事务里读过的行不再查库；全都读过、或者一个主键都没给时不访问数据库。
+func (t user) ListByIds(ctx context.Context, ids []int64) []*User {
+	const query = "SELECT " + selectColumnsUser + " FROM \"public\".\"user\" WHERE \"id\" = ANY($1)"
+	return dbctx.QueryByIDs(ctx, dbctx.ReaderFromCtx(ctx, DBName), "user", query, scanUser, ids)
+}
+
 // DeleteById 按主键标记删除，提交前 flush 成 DELETE；找不到返回 false。
 func (t user) DeleteById(ctx context.Context, id int64) bool {
 	o := t.GetById(ctx, id)
