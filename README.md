@@ -6,6 +6,7 @@
 - 业务只调 `SetXxx`，提交前只把改过的列合并成一个 Batch 发出；
 - 同一个事务里同一行只有一个对象，失败时内存里的对象恢复成从库里读到的样子；
 - `AfterCommit` / `AfterRollback` 在结果确定之后执行，发包不会早于提交（不保证送达，见 design.md 3.2）；
+- 往返少：BEGIN 和加锁一次发出，持锁改一行一共 4 次往返；一次查一组、插一组各只花一次（`ListByIds`、`InsertAll`）；
 - 用错了当场失败：事务外改实体、改按值拷贝出来的实体、改已经删除的实体、不持锁改别的玩家的行、嵌套事务、`pdb.xml` 写错的属性。
 
 ```go
@@ -36,6 +37,16 @@ err = dbpool.Procedure(ctx, dbpool.ProcedureOptions{Lock: dbpool.TryAdvisoryLock
 })
 // err 是 nil、业务自己的错误、SQL 错误（唯一键冲突用 errors.As 取 *pgconn.PgError）、
 // dbpool.ErrAdvisoryLockNotAcquired（玩家忙）、dbpool.ErrTimeout、dbpool.ErrRowChanged 或 dbpool.ErrCommitUnknown
+
+// 循环里逐个查、逐条插，每次都是一次网络往返。一次查一组、插一组只花一次：
+err = dbpool.Procedure(ctx, dbpool.ProcedureOptions{Lock: dbpool.AdvisoryLock(uid)}, func(ctx context.Context) error {
+    old := ptable.UserMailTable.ListByUidConfIds(ctx, uid, confIDs) // pdb.xml 的索引写 batch="true" 才有；按主键的 ListByIds 都有
+    for _, m := range old {
+        m.SetState(read)
+    }
+    ptable.UserMailTable.InsertAll(ctx, newMails) // 主键都回填，之后照常 SetXxx / Delete
+    return nil
+})
 
 // 事务外的只读查询
 err = dbpool.Query(ctx, func(ctx context.Context) error {
@@ -76,7 +87,7 @@ err = logDB.WithTx(ctx, func(ctx context.Context) error {
     <!-- lock="uid"：每一行归 uid 那把咨询锁管，不持有它的事务只能读。必须写明，不归哪把锁管的表写 lock="none" -->
     <table name="user_red_envelope" bean="RedEnvelope" lock="uid">
         <primaryKey variable="id" autoIncrement="true"/>
-        <index variable="uid,actId" unique="true"/> 生成 GetByUidActId
+        <index variable="uid,actId" unique="true"/> 生成 GetByUidActId；加上 batch="true" 另有 ListByUidActIds(ctx, uid, actIds)
     </table>
 </pdb>
 ```
@@ -95,7 +106,7 @@ ptable.ChatMessageTable.CreatePartitions(ctx, now, now.AddDate(0, 3, 0)) // 在�
 ptable.ChatMessageTable.SelectByUidNpcId(ctx, uid, npcID).CreatedAtBetween(from, to).OrderBySeq().List() // 范围必填
 ```
 
-`showSQL` 会把参数（玩家的数据）写进日志，只在开发时打开；线上只配 `slowSQLMs`，记慢的、失败的语句，不带参数。
+`showSQL` 会把参数（玩家的数据）写进日志，只在开发时打开；线上只配 `slowSQLMs`，记慢的、失败的语句，不带参数；慢的事务另记一条，带着和数据库交互了几次。
 
 属性写错、元素写错都会报错并指出行号。全部属性和生成规则见 [docs/design.md](docs/design.md) 第 4 节。
 
