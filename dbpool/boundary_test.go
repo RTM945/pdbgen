@@ -3,8 +3,11 @@ package dbpool
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
+	"net"
+	"os"
 	"runtime"
 	"strings"
 	"sync"
@@ -112,6 +115,42 @@ func TestCallerCancelIsNotTimeout(t *testing.T) {
 	})
 	if !errors.Is(err, context.Canceled) || errors.Is(err, ErrTimeout) {
 		t.Fatalf("调用方取消应该返回 context.Canceled、不带 ErrTimeout，实际: %v", err)
+	}
+}
+
+// TestInterruptedWriteIsClassified 正在往网络上写的时候预算到期、调用方取消，pgx 返回的是 "i/o timeout"：
+// 错误照样认得出是哪一种。错误是构造的：真的打断一次很大的写，pgx 要占着连接最多 15 秒收尾。
+func TestInterruptedWriteIsClassified(t *testing.T) {
+	setupTestDB(t)
+	write := fmt.Errorf("write failed: %w", &net.OpError{Op: "write", Net: "tcp", Err: os.ErrDeadlineExceeded})
+	interrupted := func(ctx context.Context) error { <-ctx.Done(); return write }
+	cancelled := func() context.Context {
+		ctx, cancel := context.WithCancel(t.Context())
+		time.AfterFunc(10*time.Millisecond, cancel)
+		return ctx
+	}
+	expired := func(run func(context.Context) error) error {
+		ctx, cancel := context.WithTimeoutCause(t.Context(), 10*time.Millisecond, ErrTimeout)
+		defer cancel()
+		return run(ctx)
+	}
+	query := func(ctx context.Context) error { return Query(ctx, interrupted) }
+	timedOut := ReadStats().Procedures.TimedOut
+	for name, tc := range map[string]struct{ err, want error }{
+		"事务取消":     {WithTx(cancelled(), interrupted), context.Canceled},
+		"事务到期":     {Procedure(t.Context(), ProcedureOptions{Timeout: 10 * time.Millisecond}, interrupted), ErrTimeout},
+		"Query 取消": {query(cancelled()), context.Canceled},
+		"Query 到期": {expired(query), ErrTimeout},
+	} {
+		if !errors.Is(tc.err, tc.want) || !errors.Is(tc.err, write) || errors.Is(tc.err, ErrTimeout) != (tc.want == ErrTimeout) {
+			t.Errorf("%s: 期望 %v，实际 %v", name, tc.want, tc.err)
+		}
+	}
+	if n := ReadStats().Procedures.TimedOut - timedOut; n != 1 {
+		t.Errorf("TimedOut 多了 %d 次，期望 1", n)
+	}
+	if err := WithTx(t.Context(), func(context.Context) error { return write }); err != write {
+		t.Errorf("没有取消也没有到期时，错误应该原样返回: %v", err)
 	}
 }
 

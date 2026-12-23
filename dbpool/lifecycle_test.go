@@ -688,6 +688,51 @@ func TestCommitConnectionLost(t *testing.T) {
 	})
 }
 
+// TestCommitResponseLost 数据库提交了，结果丢在路上：返回 ErrCommitUnknown，内存保留改后的值，不跑任何钩子，
+// 实体脱离事务，连接断开不还回池，之后的事务不受影响。
+func TestCommitResponseLost(t *testing.T) {
+	setupTestDB(t)
+	link := openSlow(t, time.Nanosecond, nil)
+	uid := time.Now().UnixNano()
+	id := insertEnvelope(t, uid)
+
+	var hooks int
+	var changed, added *ptable.RedEnvelope
+	link.LoseCommits.Store(1)
+	err := withUID(t.Context(), uid, func(ctx context.Context) error {
+		dbctx.AfterCommit(ctx, func(context.Context) { hooks++ })
+		dbctx.AfterRollback(ctx, func(context.Context) { hooks++ })
+		changed = ptable.UserRedEnvelopeTable.GetById(ctx, id)
+		changed.SetTotal(77)
+		added = newEnvelope(ctx, uid, 99)
+		return nil
+	})
+	if !errors.Is(err, ErrCommitUnknown) || hooks != 0 {
+		t.Fatalf("应该返回 ErrCommitUnknown，不跑钩子，实际 err=%v 执行了 %d 个", err, hooks)
+	}
+	if changed.Total() != 77 || added.Id() == 0 {
+		t.Errorf("内存不应该回滚: total=%d id=%d", changed.Total(), added.Id())
+	}
+	mustPanic(t, "is not in a transaction", func() { changed.SetTotal(78) })
+	mustPanic(t, "is not in a transaction", func() { added.SetTotal(78) })
+	waitIdle(t)
+
+	if err := withUID(t.Context(), uid, func(ctx context.Context) error { // 重试前先看库里：两处都提交了
+		if got := ptable.UserRedEnvelopeTable.GetById(ctx, id); got.Total() != 77 {
+			t.Errorf("库里 total=%d，期望 77", got.Total())
+		}
+		if ptable.UserRedEnvelopeTable.GetByUidActId(ctx, uid, 99) == nil {
+			t.Error("库里应该有新插入的行")
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if s := ReadStats().Procedures; s.Unknown != 1 {
+		t.Errorf("Unknown 计数是 %d，期望 1", s.Unknown)
+	}
+}
+
 // TestCommitSerializationFailure COMMIT 时报 40001（事务自己改成了 SERIALIZABLE）：确定没提交，调用方拿得到 SQLSTATE。
 func TestCommitSerializationFailure(t *testing.T) {
 	setupTestDB(t)
@@ -727,11 +772,11 @@ func TestCommitSerializationFailure(t *testing.T) {
 	}
 }
 
-// notSentError 是 pgx 确定还没发出任何数据的错误（pgconn.SafeToRetry）。
-type notSentError struct{}
+// safeToRetryError 是 pgx 说可以放心重试的错误。COMMIT 发出去之后连接断开时 pgx 报的也是它，所以不能相信。
+type safeToRetryError struct{}
 
-func (notSentError) Error() string     { return "not sent" }
-func (notSentError) SafeToRetry() bool { return true }
+func (safeToRetryError) Error() string     { return "conn closed" }
+func (safeToRetryError) SafeToRetry() bool { return true }
 
 // TestNotCommitted COMMIT 的错误分类：能证明没提交的才按回滚处理，其余都是结果不确定。错误是构造的；
 // 真实的库上能产生的（延迟约束、串行化失败、连接断开、等超时）见 TestCommit*。
@@ -751,7 +796,8 @@ func TestNotCommitted(t *testing.T) {
 		"数据库崩溃":              {pg("PANIC", "XX000"), false},
 		"08007 事务结果未知":       {pg("ERROR", "08007"), false},
 		"40003 语句是否完成未知":     {pg("ERROR", "40003"), false},
-		"没有发出去":              {fmt.Errorf("commit: %w", notSentError{}), true},
+		"没有发出去":              {fmt.Errorf("%w: %w", errCommitNotSent, safeToRetryError{}), true},
+		"pgx 说可以重试":          {safeToRetryError{}, false},
 		"代理报的错":              {&pgconn.PgError{Severity: "ERROR", Code: "08P01"}, false},
 		"连接断开":               {io.ErrUnexpectedEOF, false},
 		"等超时":                {context.DeadlineExceeded, false},

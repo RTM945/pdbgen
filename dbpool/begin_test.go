@@ -26,14 +26,14 @@ func TestRoundTrips(t *testing.T) {
 	uid := time.Now().UnixNano()
 	ids := seedMails(t, uid)
 	for _, s := range rttScenes() {
-		calls, turns := ReadStats().DBCalls, link.turns.Load()
+		calls, turns := ReadStats().DBCalls, link.Turns.Load()
 		if err := s.run(t.Context(), uid, ids); err != nil {
 			t.Errorf("%s: %v", s.name, err)
 		}
 		if got := ReadStats().DBCalls - calls; got != uint64(s.calls) {
 			t.Errorf("%s: 期望 %d 次交互，实际 %d", s.name, s.calls, got)
 		}
-		if got := link.turns.Load() - turns; got < int64(s.calls) || got > int64(s.calls) && !s.bigBatch {
+		if got := link.Turns.Load() - turns; got < int64(s.calls) || got > int64(s.calls) && !s.bigBatch {
 			t.Errorf("%s: 期望 %d 次往返，网络上实际 %d", s.name, s.calls, got)
 		}
 	}
@@ -142,12 +142,25 @@ func TestBeginFailures(t *testing.T) {
 			return ok && pgErr.Code == code
 		}
 	}
+	// 确认在排队了才杀。这把锁的 key 只有这个测试用，排队的只能是它自己开的连接
+	kill := func(ctx context.Context, _ context.CancelFunc) error {
+		pid, err := waitBlocked(ctx, holder.pool, key)
+		if err != nil {
+			return err
+		}
+		var ok bool
+		if err := holder.pool.QueryRow(ctx, "SELECT pg_terminate_backend($1)", pid).Scan(&ok); err != nil || !ok {
+			return fmt.Errorf("terminate backend %d: ok=%v, err=%v", pid, ok, err)
+		}
+		return nil
+	}
 	is := func(target error) func(error) bool { return func(err error) bool { return errors.Is(err, target) } }
 	for _, tc := range []struct {
 		name string
 		lock LockSpec
 		conf func(*Config)
 		opts func(context.Context) (context.Context, time.Duration)
+		side func(context.Context, context.CancelFunc) error // 等锁的同时在另一个 goroutine 里做的事
 		want func(error) bool
 
 		newConns int64
@@ -156,18 +169,12 @@ func TestBeginFailures(t *testing.T) {
 		{name: "lock_timeout", lock: AdvisoryLock(key), conf: func(c *Config) { c.LockTimeout = wait }, want: is(ErrAdvisoryLockNotAcquired)},
 		{name: "statement_timeout", lock: AdvisoryLock(key), conf: func(c *Config) { c.StatementTimeout = wait }, want: pgCode("57014")},
 		{name: "预算到期", lock: AdvisoryLock(key), opts: func(ctx context.Context) (context.Context, time.Duration) { return ctx, wait }, want: is(ErrTimeout), newConns: 3},
-		{name: "调用方取消", lock: AdvisoryLock(key), opts: func(ctx context.Context) (context.Context, time.Duration) {
-			ctx, cancel := context.WithCancel(ctx)
-			time.AfterFunc(wait, cancel)
-			return ctx, 0
+		{name: "调用方取消", lock: AdvisoryLock(key), side: func(ctx context.Context, cancel context.CancelFunc) error {
+			_, err := waitBlocked(ctx, holder.pool, key) // 确认在排队了才取消
+			cancel()
+			return err
 		}, want: is(context.Canceled), newConns: 3},
-		{name: "连接被杀", lock: AdvisoryLock(key), opts: func(ctx context.Context) (context.Context, time.Duration) {
-			time.AfterFunc(wait, func() {
-				_, _ = holder.pool.Exec(context.Background(), `SELECT pg_terminate_backend(pid) FROM pg_locks WHERE locktype = 'advisory' AND NOT granted
-					AND classid::bigint = ($1::bigint >> 32) AND objid::bigint = ($1::bigint & 4294967295)`, key)
-			})
-			return ctx, 0
-		}, want: pgCode("57P01"), newConns: 3},
+		{name: "连接被杀", lock: AdvisoryLock(key), side: kill, want: pgCode("57P01"), newConns: 3},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			reopen(t, func(c *Config) {
@@ -190,10 +197,25 @@ func TestBeginFailures(t *testing.T) {
 				if tc.opts != nil {
 					ctx, timeout = tc.opts(ctx)
 				}
+				ctx, cancel := context.WithCancel(ctx)
+				var side sync.WaitGroup
+				var sideErr error
+				if tc.side != nil {
+					side.Go(func() {
+						if sideErr = tc.side(ctx, cancel); sideErr != nil {
+							cancel() // 没做成，不要让下面一直等锁
+						}
+					})
+				}
 				err := Procedure(ctx, ProcedureOptions{Lock: tc.lock, Timeout: timeout}, func(context.Context) error {
 					t.Error("没拿到锁不应该进回调")
 					return nil
 				})
+				side.Wait()
+				cancel()
+				if sideErr != nil {
+					t.Fatalf("%v（事务返回 %v）", sideErr, err)
+				}
 				if !tc.want(err) {
 					t.Fatalf("错误不对: %v", err)
 				}
@@ -231,6 +253,27 @@ func TestLockWaitSeesLatest(t *testing.T) {
 	if countMails(t, "id = $1 AND state = 20", ids[0]) != 1 {
 		t.Error("20 次加一有丢失")
 	}
+}
+
+// TestPoolExhausted 连接都被占着时，等到预算到期返回 ErrTimeout，不进回调；连接还回来之后照常能用。
+func TestPoolExhausted(t *testing.T) {
+	reopen(t, func(c *Config) { c.MaxConns, c.MinConns = 1, 0 })
+	if err := WithTx(t.Context(), func(context.Context) error { // 占着唯一的连接
+		err := Procedure(t.Context(), ProcedureOptions{Timeout: 50 * time.Millisecond}, func(context.Context) error {
+			t.Error("没有连接不应该进回调")
+			return nil
+		})
+		if !errors.Is(err, ErrTimeout) {
+			t.Errorf("期望 ErrTimeout，实际 %v", err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := WithTx(t.Context(), func(context.Context) error { return nil }); err != nil {
+		t.Error(err)
+	}
+	waitIdle(t)
 }
 
 // TestPoolSizes 连接比 goroutine 少得多时：不泄漏、不串连接，钩子里能开新事务（钩子不占着原来的连接）。
