@@ -67,19 +67,20 @@ func fileName(table string) string { return table + ".pdb.go" }
 // 模块改名时不用改模板。
 var dbctxImport = path.Join(path.Dir(reflect.TypeFor[readxml.Schema]().PkgPath()), "dbctx")
 
-// at 是错误信息开头的位置：pdb.xml:12:。schema 不是从文件读的（测试里拼的）时为空。
-func at(schema *readxml.Schema, line int) string {
-	if schema.File == "" {
-		return ""
-	}
-	return fmt.Sprintf("%s:%d: ", schema.File, line)
-}
-
 // generateAll 生成每张表的代码：文件名 → 内容。所有问题一次报出来，带 pdb.xml 的行号。
 func generateAll(schema *readxml.Schema) (map[string][]byte, error) {
-	errs := checkTables(schema)
 	files := make(map[string][]byte, len(schema.Tables))
-	for _, table := range schema.Tables {
+	var errs []string
+	bad := map[int]bool{}
+	for _, p := range readxml.Check(schema) {
+		errs = append(errs, schema.At(p.Line)+p.Message)
+		bad[p.Table] = true
+	}
+	errs = append(errs, checkTables(schema)...)
+	for i, table := range schema.Tables {
+		if bad[i] { // 定义本身就不对，生成代码的规则等改好再查
+			continue
+		}
 		data, err := generateTable(schema, table)
 		if err != nil {
 			errs = append(errs, err.Error())
@@ -238,12 +239,6 @@ func quoteIdent(s string) string {
 	return q[1 : len(q)-1]
 }
 
-// supportedTypes 与 gen/ddl 的类型映射一致。
-var supportedTypes = map[string]bool{
-	"int64": true, "int32": true, "int16": true, "int8": true,
-	"string": true, "bool": true, "float32": true, "float64": true,
-}
-
 // reservedNames 是生成代码自己用的名字：实体的内部字段，查询方法的接收者、参数和局部变量。
 var reservedNames = map[string]bool{
 	"loaded": true, "deleted": true, "detached": true, "foreign": true, "dirty": true,
@@ -257,60 +252,37 @@ var reservedMethods = map[string]bool{
 	"LockKey": true, "MarkForeign": true,
 }
 
+// checkVariable 检查只和生成的 Go 代码有关的规则，列名和类型本身由 readxml.Check 检查。
 func checkVariable(v readxml.Variable) string {
 	switch {
 	case token.IsKeyword(v.Name):
 		return fmt.Sprintf("column name %q is a Go keyword; use another name (such as typ or kind)", v.Name)
-	case !token.IsIdentifier(v.Name) || v.Name[0] < 'a' || v.Name[0] > 'z':
-		return fmt.Sprintf("column name %q must be a Go identifier that starts with a lowercase letter", v.Name)
 	case reservedNames[v.Name] || reservedMethods[readxml.PascalCase(v.Name)]:
 		return fmt.Sprintf("column name %q is used inside the generated code; use another name", v.Name)
-	case supportedTypes[v.Type]:
-		return ""
 	}
-	if _, ok := readxml.VectorDims(v.Type); ok {
-		return ""
-	}
-	return fmt.Sprintf("column %q has unsupported type %q (supported: int64, int32, int16, int8, string, bool, float32, float64, vector(N) with N from 1 to 16000)", v.Name, v.Type)
+	return ""
 }
 
-// validTableName 报告表名是不是小写字母开头的 snake_case：它同时是 SQL 表名、Go 文件名和 Go 名字的一部分，
-// 只用小写字母、数字和下划线，大小写不敏感的文件系统上也不会两张表写进同一个文件。
-func validTableName(name string) bool {
-	for i, c := range name {
-		switch {
-		case c >= 'a' && c <= 'z':
-		case i > 0 && (c >= '0' && c <= '9' || c == '_'):
-		default:
-			return false
-		}
-	}
-	return name != ""
-}
-
-// checkTables 检查跨表的约束：表名合法、不重复；一个 bean 只能映射一张表——
+// checkTables 检查生成代码的名字：列名（checkVariable）；文件名不和 DBName 的冲突；一个 bean 只能映射一张表——
 // 生成的类型和表一一对应，身份表按表名区分记录。
 func checkTables(schema *readxml.Schema) []string {
 	var errs []string
-	tables := make(map[string]readxml.Table)
 	types := make(map[string]readxml.Table)
 	for _, t := range schema.Tables {
-		if !validTableName(t.Name) {
-			errs = append(errs, at(schema, t.Line)+fmt.Sprintf("table %q: the table name may only use lowercase letters, digits and underscores, and must start with a letter", t.Name))
-			continue
+		if bean, err := readxml.FindBean(schema, t.Bean); err == nil {
+			for _, v := range bean.Variables {
+				if msg := checkVariable(v); msg != "" {
+					errs = append(errs, schema.At(v.Line)+fmt.Sprintf("table %q: %s", t.Name, msg))
+				}
+			}
 		}
 		if fileName(t.Name) == dbNameFile {
-			errs = append(errs, at(schema, t.Line)+fmt.Sprintf("table %q: the generated file has the same name as %s, which holds DBName; use another table name", t.Name, dbNameFile))
+			errs = append(errs, schema.At(t.Line)+fmt.Sprintf("table %q: the generated file has the same name as %s, which holds DBName; use another table name", t.Name, dbNameFile))
 			continue
 		}
-		if other, ok := tables[t.Name]; ok {
-			errs = append(errs, at(schema, t.Line)+fmt.Sprintf("table %q is already defined on line %d", t.Name, other.Line))
-			continue
-		}
-		tables[t.Name] = t
 		typeName := readxml.PascalCase(t.Bean)
-		if other, ok := types[typeName]; ok {
-			errs = append(errs, at(schema, t.Line)+fmt.Sprintf(
+		if other, ok := types[typeName]; ok && other.Name != t.Name {
+			errs = append(errs, schema.At(t.Line)+fmt.Sprintf(
 				"table %q and table %q (line %d) generate the same type %s; a bean can only be used by one table", t.Name, other.Name, other.Line, typeName))
 			continue
 		}
@@ -319,10 +291,11 @@ func checkTables(schema *readxml.Schema) []string {
 	return errs
 }
 
+// buildTableGen 建出一张表的模板数据。table 已经过了 readxml.Check，这里只查 Go 代码自己的规则。
 func buildTableGen(schema *readxml.Schema, table readxml.Table) (tableGen, error) {
 	var errs []string
 	fail := func(line int, format string, args ...any) {
-		errs = append(errs, at(schema, line)+fmt.Sprintf("table %q: ", table.Name)+fmt.Sprintf(format, args...))
+		errs = append(errs, schema.At(line)+fmt.Sprintf("table %q: ", table.Name)+fmt.Sprintf(format, args...))
 	}
 	result := func(gen tableGen) (tableGen, error) {
 		if len(errs) > 0 {
@@ -340,14 +313,9 @@ func buildTableGen(schema *readxml.Schema, table readxml.Table) (tableGen, error
 	}
 	bean, err := readxml.FindBean(schema, table.Bean)
 	if err != nil {
-		fail(table.Line, "bean %q is not defined", table.Bean)
-		return result(gen)
+		return gen, err
 	}
 	pk := table.PrimaryKey
-	if pk == nil {
-		fail(table.Line, "missing <primaryKey>")
-		return result(gen)
-	}
 	gen.TypeName = readxml.PascalCase(bean.Name)
 	gen.ReceiverName = readxml.LowerCamelCase(bean.Name)
 	gen.TableAccessor = readxml.PascalCase(table.Name) + "Table"
@@ -358,13 +326,6 @@ func buildTableGen(schema *readxml.Schema, table readxml.Table) (tableGen, error
 
 	fields := make(map[string]field, len(bean.Variables))
 	for _, v := range bean.Variables {
-		if msg := checkVariable(v); msg != "" {
-			fail(v.Line, "%s", msg)
-		}
-		if _, ok := fields[v.Name]; ok {
-			fail(v.Line, "duplicate column %q", v.Name)
-			continue
-		}
 		f := field{
 			Name:         v.Name,
 			MethodName:   readxml.PascalCase(v.Name),
@@ -374,9 +335,6 @@ func buildTableGen(schema *readxml.Schema, table readxml.Table) (tableGen, error
 		}
 		if dims, ok := readxml.VectorDims(v.Type); ok {
 			f.GoType, f.Dims = "dbctx.Vector", dims
-			if table.Partition != nil {
-				fail(v.Line, "column %q: vector columns are not supported in partitioned tables", v.Name)
-			}
 		} else {
 			gen.ReadFields = append(gen.ReadFields, f)
 		}
@@ -391,15 +349,9 @@ func buildTableGen(schema *readxml.Schema, table readxml.Table) (tableGen, error
 
 	pkFields := []field{gen.PK}
 	if table.Partition != nil {
-		if problems := readxml.CheckPartition(bean, table); len(problems) > 0 {
-			for _, p := range problems {
-				fail(p.Line, "%s", p.Message)
-			}
-			return result(gen)
-		}
 		f := fields[table.Partition.Variable]
 		gen.Partition, gen.PartitionSQL = &f, readxml.SnakeCase(f.Name)
-		start, _ := table.Partition.StartTime() // 写错的 CheckPartition 报过了
+		start, _ := table.Partition.StartTime() // 写错的 readxml.Check 报过了
 		gen.PartitionDays, gen.PartitionStart, gen.PartitionUnix = table.Partition.Days, table.Partition.Start, start.Unix()
 		pkFields = nil
 		for _, name := range pk.Variables() {
@@ -410,15 +362,6 @@ func buildTableGen(schema *readxml.Schema, table readxml.Table) (tableGen, error
 		gen.PKColumns = append(gen.PKColumns, f.Column)
 	}
 
-	// 普通表的身份表、Insert 回填、GetById 的缓存都按 int64 自增主键实现，其他主键一律拒绝。
-	switch {
-	case gen.Partition != nil:
-	case gen.PK.Name == "":
-		fail(pk.Line, "primary key %q is not in the bean", pk.Variable)
-		return result(gen)
-	case gen.PK.GoType != "int64" || !pk.AutoIncrement:
-		fail(pk.Line, "primary key %q must be int64 with autoIncrement=\"true\"", pk.Variable)
-	}
 	switch {
 	case gen.Partition != nil: // 没有脏位，列数不限
 	case len(gen.UpdateFields) == 0:
@@ -466,7 +409,6 @@ func buildTableGen(schema *readxml.Schema, table readxml.Table) (tableGen, error
 	pkQuery.IsPrimaryKey = gen.Partition == nil // 分区表没有身份，不查身份表
 	gen.QueryMethods = append(gen.QueryMethods, pkQuery)
 	pkKey := strings.Join(pk.Variables(), ",")
-	seen := map[string]bool{pkKey: true}
 	names := map[string]bool{pkQuery.Suffix: true}
 	funcs := map[string]bool{pkQuery.Func: true}
 	// Select 链按主键和普通索引的前缀生成（selectEntry）。部分索引不生成：它的常量条件要逐字写进 SQL，
@@ -480,59 +422,17 @@ func buildTableGen(schema *readxml.Schema, table readxml.Table) (tableGen, error
 	addSelect(pk.Line, pkKey, pkFields)
 	for _, index := range table.Indexes {
 		vars := readxml.SplitTrimSpace(index.Variable)
-		var conds []readxml.Condition
-		switch {
-		case index.Where != "":
-			if conds, err = readxml.ParseWhere(bean, pk.Variable, index.Where); err != nil {
-				fail(index.Line, "%v", err)
-				continue
-			}
-			if !token.IsIdentifier(index.Method) || !token.IsExported(index.Method) {
-				fail(index.Line, "partial index (where=%q) needs a method name: a Go identifier that starts with an uppercase letter", index.Where)
-				continue
-			}
-			if len(vars) == 0 && index.Unique {
-				fail(index.Line, "partial index %s has no variable, so it cannot be unique", index.Method)
-				continue
-			}
-		case index.Method != "":
-			fail(index.Line, "method=%q is only for partial indexes; add where", index.Method)
-			continue
-		case len(vars) == 0:
-			fail(index.Line, "<index> needs variable or where")
-			continue
-		}
 		key := strings.Join(vars, ",")
-		if conds != nil {
+		var conds []readxml.Condition
+		if index.Where != "" {
+			if conds, err = readxml.ParseWhere(bean, pk.Variable, index.Where); err != nil {
+				return gen, err
+			}
 			key += " WHERE " + readxml.WhereSQL(conds, func(s string) string { return s })
 		}
-		if seen[key] {
-			fail(index.Line, "index (%s) repeats the primary key or another index", key)
-			continue
-		}
-		seen[key] = true
-
-		indexFields := make([]field, 0, len(vars))
-		used := make(map[string]bool, len(vars))
-		ok := true
-		for _, name := range vars {
-			f, found := fields[name]
-			switch {
-			case !found:
-				fail(index.Line, "index (%s): column %q is not in the bean", key, name)
-				ok = false
-			case used[name]:
-				fail(index.Line, "index (%s): duplicate column %q", key, name)
-				ok = false
-			case f.Dims > 0:
-				fail(index.Line, "index (%s): vector column %q cannot be in an index", key, name)
-				ok = false
-			}
-			used[name] = true
-			indexFields = append(indexFields, f)
-		}
-		if !ok {
-			continue
+		indexFields := make([]field, len(vars))
+		for i, name := range vars {
+			indexFields[i] = fields[name]
 		}
 		if gen.needsPartitionRange(indexFields) {
 			for _, name := range gen.partitionRange() {

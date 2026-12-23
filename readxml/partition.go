@@ -32,18 +32,12 @@ func (p *Partition) StartTime() (time.Time, error) {
 	return t, nil
 }
 
-// Problem 是 CheckPartition 发现的一个问题，Line 是 pdb.xml 的行号。
-type Problem struct {
-	Line    int
-	Message string
-}
-
-// CheckPartition 检查分区表（table.Partition 非 nil）的写法，两个生成器共用，所有问题一次返回。
+// CheckPartition 检查分区表（table.Partition 非 nil）的写法，由 Check 调用，所有问题一次返回。
 // 主键、唯一索引必须包含分区列是 PostgreSQL 的限制（SQLSTATE 0A000）：唯一性由每个分区各自的索引保证。
 func CheckPartition(bean *Bean, table Table) []Problem {
 	var problems []Problem
 	add := func(line int, format string, args ...any) {
-		problems = append(problems, Problem{line, fmt.Sprintf(format, args...)})
+		problems = append(problems, Problem{Line: line, Message: fmt.Sprintf(format, args...)})
 	}
 	p := table.Partition
 	if p.Days < 1 || p.Days > maxPartitionDays {
