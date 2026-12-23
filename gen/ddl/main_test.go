@@ -13,8 +13,9 @@ import (
 	"pdbgen/readxml"
 )
 
-// diffTables 比较两份表结构，返回第一处不同（空 = 一样）。部分索引的条件按 normalizePredicate 比：库里存的是 PostgreSQL 反解的写法。
-func diffTables(want, got map[string]*DBTable) string {
+// diffTables 比较两份表结构，返回第一处不同（空 = 一样）。
+func diffTables(wantDB, gotDB *Database) string {
+	want, got := wantDB.Tables, gotDB.Tables
 	if len(want) != len(got) {
 		return fmt.Sprintf("表的数量 want=%d got=%d", len(want), len(got))
 	}
@@ -38,9 +39,15 @@ func diffTables(want, got map[string]*DBTable) string {
 		for indexName, wi := range w.Indexes {
 			gi, ok := g.Indexes[indexName]
 			if !ok || wi.Unique != gi.Unique || !strings.HasPrefix(strings.ReplaceAll(gi.Def, `"`, ""), wi.Def) || wi.Invalid != gi.Invalid || !reflect.DeepEqual(wi.Columns, gi.Columns) ||
-				normalizePredicate(wi.Where) != normalizePredicate(gi.Where) {
+				wi.Where != unquotePlain(gi.Where) {
 				return fmt.Sprintf("表 %s 的索引 %s want=%v got=%v", name, indexName, wi, gi)
 			}
+		}
+	}
+	// 推出来的名字库里都有。库里可以多：自增主键的序列、运行时建的分区
+	for name, owner := range wantDB.Relations {
+		if gotDB.Relations[name] != owner {
+			return fmt.Sprintf("名字 %s want=%q got=%q", name, owner, gotDB.Relations[name])
 		}
 	}
 	return ""
@@ -91,7 +98,7 @@ func TestGenerateFromBase(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{`CREATE TABLE IF NOT EXISTS "game"."probe"`, `ADD GENERATED ALWAYS AS IDENTITY (START WITH 1000)`, `CREATE UNIQUE INDEX IF NOT EXISTS "idx_probe_uid"`} {
+	for _, want := range []string{`CREATE TABLE "game"."probe"`, `ADD GENERATED ALWAYS AS IDENTITY (START WITH 1000)`, `CREATE UNIQUE INDEX "idx_probe_uid"`} {
 		if !strings.Contains(full, want) {
 			t.Fatalf("-base empty 应该有 %q:\n%s", want, full)
 		}
@@ -216,16 +223,16 @@ func TestGenerateIndexDDLPartial(t *testing.T) {
 		want  string
 	}{
 		{readxml.Index{Variable: "uid"},
-			`CREATE INDEX IF NOT EXISTS "idx_probe_uid" ON "public"."probe" ("uid");`},
+			`CREATE INDEX "idx_probe_uid" ON "public"."probe" ("uid");`},
 		{readxml.Index{Where: "workerEnabled=true", Method: "WorkerEnabled"},
-			`CREATE INDEX IF NOT EXISTS "idx_probe_where_worker_enabled" ON "public"."probe" ("id") WHERE "worker_enabled";`},
+			`CREATE INDEX "idx_probe_where_worker_enabled" ON "public"."probe" ("id") WHERE "worker_enabled";`},
 		{readxml.Index{Variable: "uid", Unique: true, Where: "state=-1, workerEnabled=false", Method: "FailedByUid"},
-			`CREATE UNIQUE INDEX IF NOT EXISTS "idx_probe_where_failed_by_uid" ON "public"."probe" ("uid") WHERE "state" = -1 AND NOT "worker_enabled";`},
+			`CREATE UNIQUE INDEX "idx_probe_where_failed_by_uid" ON "public"."probe" ("uid") WHERE "state" = -1 AND NOT "worker_enabled";`},
 	}
 	for _, c := range cases {
 		s := partialSchema(c.index)
 		var b strings.Builder
-		if err := generateIndexDDL(&b, s, s.Tables[0], c.index); err != nil {
+		if err := generateIndexDDL(&b, s, s.Tables[0], c.index, &Database{}); err != nil {
 			t.Fatal(err)
 		}
 		if got := strings.TrimSpace(b.String()); got != c.want {
@@ -234,30 +241,8 @@ func TestGenerateIndexDDLPartial(t *testing.T) {
 	}
 
 	s := partialSchema()
-	if err := generateIndexDDL(new(strings.Builder), s, s.Tables[0], readxml.Index{Where: "state=0"}); err == nil {
+	if err := generateIndexDDL(new(strings.Builder), s, s.Tables[0], readxml.Index{Where: "state=0"}, &Database{}); err == nil {
 		t.Error("部分索引没有 method 应该报错")
-	}
-}
-
-// TestNormalizePredicate 右边是本地 PostgreSQL 的 pg_get_expr(indpred) 实测结果。
-func TestNormalizePredicate(t *testing.T) {
-	cases := []struct{ ours, pg string }{
-		{`"worker_enabled"`, `worker_enabled`},
-		{`NOT "worker_enabled"`, `(NOT worker_enabled)`},
-		{`"state" = 0`, `(state = 0)`},
-		{`"state" = -1`, `(state = '-1'::integer)`},
-		{`"big" = 5000000000`, `(big = '5000000000'::bigint)`},
-		{`"state" = 0 AND "kind" = 2`, `((state = 0) AND (kind = 2))`},
-		{`"worker_enabled" AND "state" = 1`, `(worker_enabled AND (state = 1))`},
-		{``, ``},
-	}
-	for _, c := range cases {
-		if a, b := normalizePredicate(c.ours), normalizePredicate(c.pg); a != b {
-			t.Errorf("%q → %q, %q → %q", c.ours, a, c.pg, b)
-		}
-	}
-	if normalizePredicate(`"state" = 0`) == normalizePredicate(`(state = 1)`) {
-		t.Error("不同的条件不能相等")
 	}
 }
 
@@ -385,20 +370,20 @@ func TestGenerateAgainstDatabase(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		want, err := tablesFromSchema(s, schemaName)
+		want, err := databaseFromSchema(s, schemaName)
 		if err != nil {
 			t.Fatal(err)
 		}
 		if diff := diffTables(want, got); diff != "" {
-			t.Fatalf("tablesFromSchema 和库里读出来的不一样：%s", diff)
+			t.Fatalf("databaseFromSchema 和库里读出来的不一样：%s", diff)
 		}
 	}
 
 	v1 := parse("int32", "true", "")
 	mustContain(apply(v1),
-		`CREATE TABLE IF NOT EXISTS "`+schemaName+`"."probe"`,
+		`CREATE TABLE "`+schemaName+`"."probe"`,
 		`ADD GENERATED ALWAYS AS IDENTITY (START WITH 1000)`,
-		`CREATE UNIQUE INDEX IF NOT EXISTS "idx_probe_uid"`,
+		`CREATE UNIQUE INDEX "idx_probe_uid"`,
 	)
 	nothingToDo(v1)
 	matchesDatabase(v1)
@@ -414,7 +399,7 @@ func TestGenerateAgainstDatabase(t *testing.T) {
 	v2.Tables[0].Indexes = append(v2.Tables[0].Indexes, readxml.Index{Where: "flag=true", Method: "Flagged", Line: 11})
 	mustContain(apply(v2),
 		`ADD COLUMN "flag" BOOLEAN NOT NULL DEFAULT false`,
-		`CREATE INDEX IF NOT EXISTS "idx_probe_where_flagged" ON "`+schemaName+`"."probe" ("id") WHERE "flag"`,
+		`CREATE INDEX "idx_probe_where_flagged" ON "`+schemaName+`"."probe" ("id") WHERE "flag"`,
 	)
 	nothingToDo(v2)
 	matchesDatabase(v2)

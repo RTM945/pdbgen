@@ -105,10 +105,10 @@ func TestInvalidIndexDetection(t *testing.T) {
 		mustExec(t, conn, `DROP INDEX `+index)
 	}
 
-	// 同名索引建在别的表上：CREATE INDEX IF NOT EXISTS 会什么都不做
+	// 同名索引建在别的表上（各种占名字的情况见 conflict_test.go）
 	mustExec(t, conn, `CREATE TABLE "`+name+`".other (uid bigint)`)
 	mustExec(t, conn, `CREATE INDEX idx_probe_uid ON "`+name+`".other (uid)`)
-	if _, err := generate(t.Context(), s, conn); err == nil || !strings.Contains(err.Error(), "table other already has an index named idx_probe_uid") {
+	if _, err := generate(t.Context(), s, conn); err == nil || !strings.Contains(err.Error(), "the name idx_probe_uid is already used by an index on table other") {
 		t.Errorf("同名索引在别的表上应该报错，实际: %v", err)
 	}
 }
@@ -194,7 +194,7 @@ func TestExistingPrimaryKeyColumn(t *testing.T) {
 func TestGenerateRejectsBadSchema(t *testing.T) {
 	s := probeWith(t, "public", "")
 	s.Tables[0].Indexes[0].Variable = "nope"
-	if ddl, err := generateFrom(s, nil); ddl != "" || err == nil || !strings.Contains(err.Error(), `pdb.xml:5: table "probe": index (nope): column "nope" is not in the bean`) {
+	if ddl, err := generateFrom(s, &Database{}); ddl != "" || err == nil || !strings.Contains(err.Error(), `pdb.xml:5: table "probe": index (nope): column "nope" is not in the bean`) {
 		t.Errorf("应该报错、不输出 SQL，实际 err=%v\n%s", err, ddl)
 	}
 }
