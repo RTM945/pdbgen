@@ -586,8 +586,8 @@ func runModel(t *testing.T, seed uint64) {
 
 // TestEntityModel 平时跑固定的 60 个种子（480 个事务）。失败时输出种子和完整的操作序列。
 //
-//	PDBGEN_MODEL_SEED=17 go test ./dbpool -run TestEntityModel    只跑一个种子，复现失败
-//	PDBGEN_MODEL_TIME=60s go test ./dbpool -run TestEntityModel   用没跑过的种子一直跑这么久
+//	PDBGEN_MODEL_SEED=17 go test ./dbpool -run TestEntityModel -count=1    只跑一个种子，复现失败
+//	PDBGEN_MODEL_TIME=60s go test ./dbpool -run TestEntityModel -count=1   用没跑过的种子一直跑这么久
 func TestEntityModel(t *testing.T) {
 	reopen(t, func(c *Config) { c.ShowSQL = false })
 	run := func(seed uint64) {
