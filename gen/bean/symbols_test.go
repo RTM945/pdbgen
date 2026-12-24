@@ -36,6 +36,10 @@ func TestSymbolConflicts(t *testing.T) {
 			`the generated name dirtyMailBoxIdx is declared twice (table "mail" column "boxIdx" on line 4, table "mail_box" column "idx" on line 12)`},
 		{"类型和别的表的 Select 链", table("mail", "Mail", uid, `<index variable="uid,id"/>`) + table("other", "MailSelectByUid", uid, ""),
 			`the generated name MailSelectByUid is declared twice`},
+		{"类型和包里的 DBName", table("receipt", "DBName", uid, ""),
+			`pdb.xml:2: table "receipt": the generated name DBName is declared twice (pdb.pdb.go, table "receipt" bean "DBName" on line 2)`},
+		{"转换之后是 DBName", table("mail", "Mail", uid, "") + table("receipt", "d_bName", uid, ""),
+			`pdb.xml:10: table "receipt": the generated name DBName is declared twice (pdb.pdb.go, table "receipt" bean "d_bName" on line 10)`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()

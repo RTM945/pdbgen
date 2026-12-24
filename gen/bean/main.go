@@ -273,10 +273,13 @@ func checkVariable(v readxml.Variable) string {
 	return ""
 }
 
-// checkTables 检查生成代码的名字：列名（checkVariable）；文件名不和 DBName 的冲突；一个 bean 只能映射一张表——
+// checkTables 检查生成代码的名字：包名；列名（checkVariable）；文件名不和 DBName 的冲突；一个 bean 只能映射一张表——
 // 生成的类型和表一一对应，身份表按表名区分记录。
 func checkTables(schema *readxml.Schema) []string {
 	var errs []string
+	if p := schema.Package; !token.IsIdentifier(p) || p == "_" || p == "init" || p == "main" { // init、main 不能被别的包导入
+		errs = append(errs, fmt.Sprintf("package name %q cannot be used for a Go package that others import; use another name", p))
+	}
 	types := make(map[string]readxml.Table)
 	for _, t := range schema.Tables {
 		if bean, err := readxml.FindBean(schema, t.Bean); err == nil {
@@ -333,8 +336,8 @@ func buildTableGen(schema *readxml.Schema, table readxml.Table) (tableGen, error
 		fail(bean.Line, "bean name %q gives the type name %q, which is not a valid Go name", bean.Name, gen.TypeName)
 		return result(gen)
 	}
-	// 表的类型名是小写开头的 bean 名：type string struct{} 会让整个包里的 string 都变了意思
-	if r := gen.ReceiverName; token.IsKeyword(r) || types.Universe.Lookup(r) != nil || slices.Contains(imports, r) {
+	// 表的类型名是小写开头的 bean 名：type string struct{} 会让整个包里的 string 都变了意思，type init struct{} 编不过
+	if r := gen.ReceiverName; r == "init" || token.IsKeyword(r) || types.Universe.Lookup(r) != nil || slices.Contains(imports, r) {
 		fail(bean.Line, "bean name %q gives the internal type name %q, which already has a meaning in the generated code; use another name", bean.Name, r)
 		return result(gen)
 	}

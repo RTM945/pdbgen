@@ -3,9 +3,11 @@ package main
 import (
 	"cmp"
 	"encoding/json"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"pdbgen/readxml"
@@ -122,6 +124,46 @@ func TestListByPKCompiles(t *testing.T) {
 		schema.Beans[0].Variables[0].Name, schema.Tables[0].PrimaryKey.Variable = pk, pk
 		if out, err := buildGenerated(t, schema); err != nil {
 			t.Errorf("主键 %s 编不过: %v\n%s", pk, err, out)
+		}
+	}
+}
+
+// TestBeanNames bean 的名字在 Go 里、在生成的代码里有特殊含义时报错，说清是哪个 bean；只是相近的照常生成，编得过。
+func TestBeanNames(t *testing.T) {
+	const special, twice = "which already has a meaning", "is declared twice"
+	for bean, want := range map[string]string{
+		"Init": special, "init": special, "_init": special, "Context": special, "String": special, "Error": special, "Time": special,
+		"Dbctx": special, "Func": special, "New": special, "Nil": special, "Iota": special,
+		"DBName": twice, "dBName": twice, "d_BName": twice, "ReceiptTable": twice,
+		"Inits": "", "InitX": "", "in_it": "", "dbName": "", "DBNames": "", "Main": "", "Contexts": "", "Errors": "", "Receipt": "", "T": "", "Ctx": "",
+	} {
+		s := probeSchema([]readxml.Variable{{Name: "uid", Type: "int64"}, {Name: "init", Type: "int32"}, {Name: "dBName", Type: "int32"}},
+			readxml.Index{Variable: "uid,init", Batch: true})
+		s.Beans[0].Name, s.Tables[0].Bean, s.Tables[0].Name = bean, bean, "receipt"
+		files, err := generateAll(s)
+		switch {
+		case want != "":
+			if err == nil || !strings.Contains(err.Error(), want) || !strings.Contains(err.Error(), fmt.Sprintf("bean %q", bean)) && !strings.Contains(err.Error(), fmt.Sprintf("bean name %q", bean)) {
+				t.Errorf("bean %s: 期望 %q，实际 %v", bean, want, err)
+			}
+		case err != nil:
+			t.Errorf("bean %s 是合法的: %v", bean, err)
+		default:
+			if err := typeCheck(files); err != nil {
+				t.Errorf("bean %s: 生成的代码编不过: %v", bean, err)
+			}
+		}
+	}
+}
+
+// TestPackageName 包名写错时说清楚，不生成编不过、没法导入的包。
+func TestPackageName(t *testing.T) {
+	for pkg, ok := range map[string]bool{"ptable": true, "string": true, "_": false, "type": false, "a-b": false, "main": false, "init": false} {
+		s := probeSchema([]readxml.Variable{{Name: "uid", Type: "int64"}})
+		s.Package = pkg
+		files, err := generateAll(s)
+		if !ok && (err == nil || !strings.Contains(err.Error(), fmt.Sprintf("package name %q", pkg))) || ok && (err != nil || typeCheck(files) != nil) {
+			t.Errorf("package %s: %v", pkg, err)
 		}
 	}
 }
