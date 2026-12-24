@@ -305,7 +305,7 @@ Procedure(ctx, ProcedureOptions{Lock: TryAdvisoryLock2(ns, id)}, fn)   // 双 in
 Procedure(ctx, ProcedureOptions{Lock: AdvisoryLock2(ns, id)}, fn)      // 双 int32，阻塞
 ```
 
-返回值：`nil` 表示提交成功；`fn` 的错误、SQL 错误（2.4）、flush 失败原样返回；`ErrAdvisoryLockNotAcquired`（锁拿不到）、`ErrTimeout`（超过预算）、`ErrCommitUnknown`（提交结果不确定）、`ErrNestedTransaction`、`ErrNotOpen`。`fn` 的 panic 回滚后原样重抛。
+返回值：`nil` 表示提交成功；`fn` 的错误、SQL 错误（2.4）、flush 失败、COMMIT 确定没有提交的错误原样返回；`ErrAdvisoryLockNotAcquired`（锁拿不到）、`ErrTimeout`（超过预算）、`ErrCommitUnknown`（提交结果不确定）、`ErrNestedTransaction`、`ErrNotOpen`。`fn` 的 panic 回滚后原样重抛。
 
 - `Timeout` 与 `transactionTimeoutMs` 同时生效时取更早到期的那个；COMMIT 不受这个预算影响，只受 `commitTimeoutMs` 限制。
 - **不自动重试**：try 锁拿不到返回 `ErrAdvisoryLockNotAcquired`，由业务返回"稍后再试"或在上层重试；框架不在请求里空转。blocking 锁由 `lock_timeout` 限制等待，等超时同样返回 `ErrAdvisoryLockNotAcquired`——调用方只需要认这一个"忙"信号。`fn` 只执行一次。
@@ -315,8 +315,15 @@ Procedure(ctx, ProcedureOptions{Lock: AdvisoryLock2(ns, id)}, fn)      // 双 in
 
 `dbctx.AfterCommit(ctx, fn)` / `dbctx.AfterRollback(ctx, fn)` 把任务挂到当前事务：
 
-- **AfterCommit** 只在 COMMIT 明确成功后执行；COMMIT 返回错误时结果不确定，两个钩子都不执行——可能已提交，不能发失败通知；也可能没提交，不能发成功通知。
-- **AfterRollback** 在业务返回错误、panic、或 flush 失败导致回滚后执行；执行时内存对象已经恢复。
+- **AfterCommit** 只在 COMMIT 明确成功后执行。
+- **AfterRollback** 在事务回滚后执行：业务返回错误、SQL 出错、panic、`runtime.Goexit`、flush 失败、发 COMMIT 之前到期或取消，以及 COMMIT 报错但确定没有提交；执行时内存对象已经恢复。BEGIN 或拿锁就失败时没有进回调，也就没有注册过钩子。
+- **COMMIT 之后走哪条路**，报错时怎么区分后两种见第 3 节：
+
+    | COMMIT 的结果 | `Procedure` 返回 | 内存对象 | 执行的钩子 |
+    |---|---|---|---|
+    | 成功 | `nil` | 保留改后的值 | AfterCommit |
+    | 确定没有提交 | 原来的错误 | 恢复 | AfterRollback |
+    | 不确定 | `ErrCommitUnknown` | 不恢复，调用方丢弃 | 都不执行：可能已经提交，不能发失败通知；也可能没有提交，不能发成功通知。由业务按请求 ID 核对或者重试 |
 - **顺序**：都按注册顺序执行；同步执行在调用方 goroutine 上，慢钩子会拖慢请求。
 - **只能在事务里注册**：没有事务时 panic——在没有提交点的地方注册"提交后"任务，一般是 ctx 传错了。
 - **上下文**：钩子拿到的是调用方 ctx 去掉取消/超时、且不带事务的副本；保留请求 ID 等值。钩子里可以开新事务（`Procedure`），查库用 `dbpool.Query`。
@@ -432,7 +439,8 @@ genbeans 给每张表生成 `<genOutput>/<表名>.pdb.go`。`genOutput` 相对 p
 - 除主键外至少一列，最多 64 列（`dirty` 是 `uint64` 位掩码）；
 - 列名是小写字母开头的 Go 标识符，不能是 Go 关键字（`type` 换成 `typ` / `kind`），不能和生成代码的内部名字冲突（`self`、`loaded`、`deleted`、`detached`、`dirty`、`t`、`o`、`q`、`ctx`、`query`、`dbctx`，以及 `tableName`、`delete` 这类和实体方法同名的列）；
 - 类型只能是 `int64` / `int32` / `int16` / `int8` / `string` / `bool` / `float32` / `float64`；
-- bean 名首字母小写之后不能是 Go 关键字、内置名字或者生成代码导入的包（`Type`、`String`、`Error`、`Context`）；
+- bean 名首字母小写之后不能是 Go 关键字、内置名字、`init` 或者生成代码导入的包（`Type`、`String`、`Error`、`Init`、`Context`），转换后也不能是 `DBName`（`pdb.pdb.go` 里的常量）；
+- `package` 是能被别的包导入的 Go 包名，不能是 `_`、`init`、`main`；
 - `lock` 必须是 bean 里的 int64 变量（2.8）；列名也不能是 `foreign`、`lockKey`、`markForeign`（和归属检查的字段、方法冲突）；
 - 同一组列只能有一个索引，也不能和主键相同；一个 bean 只能映射一张表。
 - 表名只能是小写字母开头的 snake_case（它同时是 SQL 表名、文件名和 Go 名字的一部分）。生成的文件叫 `<表名>.pdb.go`，所以表名以 `_test` 结尾没有问题，不会被当成测试文件。以 `_linux`、`_amd64` 这类平台名结尾的，Go 只在那个平台上编译，生成器不检查，不要这样起名。
@@ -529,6 +537,15 @@ ptable.ChatMessageTable.SelectByUidNpcId(ctx, uid, npcId).CreatedAtBetween(from,
 - **Procedure 与 Transaction 的职责划分与命名**：[design-procedure-transaction.md](design-procedure-transaction.md)（提案，Phase 1-5 已实施）。实施时并入本文正文，并在变更记录里留痕。
 
 ## 7. 变更记录
+
+### 2026-12-23 生成器拒绝 DBName、init；资产核对不再漏判
+
+过程和验收结论见 [tasks/2026-12-23-maintenance-readiness.md](tasks/2026-12-23-maintenance-readiness.md)。运行时没有改。
+
+- **genbean**：重复声明的检查包括 `pdb.pdb.go`，bean 叫 `DBName` 时报错；bean 叫 `Init`、`package` 写成 `_` / `init` / `main` 时报错。以前都会生成编不过或者没法导入的代码。能用的定义生成结果不变。
+- **购买示例**：道具的累计数量是负的、或者加完会溢出时返回 `ErrItemCount`，整个事务回滚。
+- **测试**：核对资产时活动记录全没了的玩家以前查不出来；幂等测试逐个请求和库里的订单比；混合负载分开统计热点玩家和其他玩家；长跑中途也核对资产，只数真的发出去的终止信号。
+- **文档**：3.2 以前写"COMMIT 返回错误时两个钩子都不执行"，不对：确定没有提交时执行 AfterRollback，只有结果不确定时才都不执行。验收命令都加上 `-count=1`，不用缓存的结果。
 
 ### 2026-12-23 等 COMMIT 结果时连接断开不再当成没有提交；参数名不再盖住生成代码自己的名字
 

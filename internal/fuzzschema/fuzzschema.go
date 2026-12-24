@@ -10,7 +10,7 @@ import (
 )
 
 var (
-	beans  = []string{"Claims", "Mail", "MailBox", "user", "T", "claim", "Select"}
+	beans  = []string{"Claims", "Mail", "MailBox", "user", "T", "claim", "Select", "DBName", "Init"}
 	tables = []string{"claims", "user_mail", "user__mail", "mail_box", "user", "x_test", "select"}
 	types  = []string{"int64", "int32", "string", "bool", "int16", "float64", "int8", "float32", "vector(3)"}
 
@@ -20,13 +20,13 @@ var (
 		"scanT", "selectColumnsT", "selectTableT", "selectAllT", "insertT", "insertArgsT", "updateColumnsT", "dirtyTUid", "dirtyTState", "newT",
 		"len", "nil", "string", "int64", "any", "error", "make", "true",
 		"s", "v", "op", "ok", "tx", "ids", "objs", "rows", "seen", "args", "from", "to", "time", "context",
-		"setUid", "uidFrom", "createdAtFrom", "createdAtTo", "createdAtBetween", "user", "order", "x1",
+		"setUid", "uidFrom", "createdAtFrom", "createdAtTo", "createdAtBetween", "user", "order", "x1", "init", "dBName",
 	}
 
 	// 应该报错的，偶尔用一次
 	badColumns = []string{"type", "func", "ctx", "t", "o", "q", "query", "dbctx", "self", "loaded", "dirty", "tableName", "delete", "Bad", "not-go", ""}
 	badTypes   = []string{"uint8", "vector(0)", ""}
-	badBeans   = []string{"Type", "String", "Context", "a-b", ""}
+	badBeans   = []string{"Type", "String", "Context", "init", "d_BName", "a-b", ""}
 	badTables  = []string{"pdb", "Mail", "a-b", ""}
 )
 

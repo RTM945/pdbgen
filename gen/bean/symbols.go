@@ -12,9 +12,13 @@ import (
 )
 
 // checkSymbols 检查生成的代码里没有重复声明：同一个类型的方法之间（列 state 的 SetState 和列 setState 的 getter），
-// 整个包的类型、函数、常量之间（不同的表也会撞）。直接看生成出来的代码里声明了什么，不另外维护一份名字的规则，
-// 改模板不用跟着改这里。files 是文件名 → 内容。
+// 整个包的类型、函数、常量之间（不同的表也会撞，也会撞上 dbNameFile 里的）。直接看生成出来的代码里声明了什么，
+// 不另外维护一份名字的规则，改模板不用跟着改这里。files 是文件名 → 内容。
 func checkSymbols(schema *readxml.Schema, files map[string][]byte) []string {
+	common, err := declaredNames(files[dbNameFile])
+	if err != nil {
+		return []string{fmt.Sprintf("%s: %v", dbNameFile, err)}
+	}
 	var errs []string
 	owners := map[string]readxml.Table{} // 名字（方法是 类型.方法）→ 哪张表生成的
 	for _, table := range schema.Tables {
@@ -25,12 +29,15 @@ func checkSymbols(schema *readxml.Schema, files map[string][]byte) []string {
 		}
 		for _, name := range names {
 			first, ok := owners[name]
-			if !ok {
+			inCommon := slices.Contains(common, name)
+			if !ok && !inCommon {
 				owners[name] = table
 				continue
 			}
 			line, from := symbolSources(schema, table, name)
-			if first.Name != table.Name {
+			if inCommon {
+				from = append([]string{dbNameFile}, from...)
+			} else if first.Name != table.Name {
 				_, other := symbolSources(schema, first, name)
 				from = append(other, from...)
 			}
@@ -76,7 +83,7 @@ func declaredNames(src []byte) ([]string, error) {
 	return slices.DeleteFunc(names, func(n string) bool { return n == "_" }), nil // var _ dbctx.Owned = ...
 }
 
-// symbolSources 找出 table 里是哪几列、哪个部分索引的 method 生成了 name，以及最后一处的行号；都不是时算在表上。
+// symbolSources 找出 table 里是 bean 的名字、哪几列、哪个部分索引的 method 生成了 name，以及最后一处的行号；都不是时算在表上。
 func symbolSources(schema *readxml.Schema, table readxml.Table, name string) (line int, from []string) {
 	line = table.Line
 	add := func(l int, what, value string) {
@@ -86,6 +93,9 @@ func symbolSources(schema *readxml.Schema, table readxml.Table, name string) (li
 	typ, method, isMethod := strings.Cut(name, ".")
 	bean, _ := readxml.FindBean(schema, table.Bean) // readxml.Check 检查过
 	typeName := readxml.PascalCase(table.Bean)
+	if name == typeName {
+		add(bean.Line, "bean", bean.Name)
+	}
 	for _, v := range bean.Variables {
 		pascal := readxml.PascalCase(v.Name)
 		if isMethod && typ == typeName && (method == pascal || method == "Set"+pascal) || name == "dirty"+typeName+pascal {
