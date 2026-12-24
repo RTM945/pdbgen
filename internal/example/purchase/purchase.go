@@ -15,6 +15,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgconn"
@@ -26,10 +27,11 @@ import (
 var (
 	ErrInvalid         = errors.New("purchase: invalid request")
 	ErrNotEnoughCoins  = errors.New("purchase: not enough coins")
+	ErrItemCount       = errors.New("purchase: the item count in the bag is negative or would overflow")
 	ErrRequestMismatch = errors.New("purchase: this request id was already used with a different item or count")
 )
 
-// maxCount 是一次最多买几个，也保证总价不会溢出。
+// maxCount 是一次最多买几个，也保证总价不会溢出：最贵的 35 × 999。余额先比较再减，不会变成负数。
 const maxCount = 999
 
 // prices 是单价，真实的项目里来自配置表。
@@ -98,6 +100,9 @@ func buy(ctx context.Context, uid, requestID int64, itemID, count int32) (*Purch
 		item.SetUid(uid)
 		item.SetItemId(itemID)
 		ptable.ItemTable.Insert(ctx, item)
+	}
+	if n := item.Count(); n < 0 || n > math.MaxInt64-int64(count) { // 返回错误，前面扣的币一起回滚
+		return nil, fmt.Errorf("%w: item %d has %d, buying %d", ErrItemCount, itemID, n, count)
 	}
 	item.SetCount(item.Count() + int64(count))
 

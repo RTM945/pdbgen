@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
+	"math"
 	"math/rand/v2"
 	"net/url"
 	"os"
@@ -154,6 +156,48 @@ func TestPurchase(t *testing.T) {
 	check(t, conn, uid, 100, 4)
 }
 
+// TestPurchaseItemCount 道具的累计数量：加到上限为止都能买，再多、或者库里已经是负数时报错，什么都不改。
+func TestPurchaseItemCount(t *testing.T) {
+	_, conn := open(t)
+	const coins, count = 100, 3
+	for i, tc := range []struct {
+		have int64
+		ok   bool
+	}{
+		{0, true}, {7, true}, {math.MaxInt64 - count, true},
+		{math.MaxInt64 - count + 1, false}, {math.MaxInt64, false}, {-1, false}, {math.MinInt64, false},
+	} {
+		uid := int64(100 + i)
+		newWallet(t, uid, coins)
+		if _, err := conn.Exec(t.Context(), `INSERT INTO pdbgen_purchase_example.item (uid, item_id, count) VALUES ($1, 1, $2)`, uid, tc.have); err != nil {
+			t.Fatal(err)
+		}
+		r, err := Purchase(t.Context(), uid, 1, 1, count)
+		wantCoins, wantHave, wantOrders := int64(coins), tc.have, 0
+		if tc.ok {
+			wantCoins, wantHave, wantOrders = coins-30, tc.have+count, 1
+			if err != nil {
+				t.Fatalf("已有 %d: %v", tc.have, err)
+			}
+			if again, err := Purchase(t.Context(), uid, 1, 1, count); err != nil || !again.Replayed || again.OrderID != r.OrderID { // 到了上限也能重放
+				t.Errorf("已有 %d，重复请求: %+v %v", tc.have, again, err)
+			}
+		} else if r != nil || !errors.Is(err, ErrItemCount) {
+			t.Errorf("已有 %d: 期望 ErrItemCount，实际 %+v %v", tc.have, r, err)
+		}
+		var gotCoins, gotHave int64
+		var gotOrders int
+		if err := conn.QueryRow(t.Context(), `SELECT (SELECT coins FROM pdbgen_purchase_example.wallet WHERE uid = $1),
+			(SELECT count FROM pdbgen_purchase_example.item WHERE uid = $1), (SELECT count(*) FROM pdbgen_purchase_example.purchase_order WHERE uid = $1)`,
+			uid).Scan(&gotCoins, &gotHave, &gotOrders); err != nil {
+			t.Fatal(err)
+		}
+		if gotCoins != wantCoins || gotHave != wantHave || gotOrders != wantOrders {
+			t.Errorf("已有 %d: 期望余额 %d、道具 %d、%d 单，实际 %d、%d、%d", tc.have, wantCoins, wantHave, wantOrders, gotCoins, gotHave, gotOrders)
+		}
+	}
+}
+
 // TestPurchaseUniqueConflict 没拿玩家锁的代码抢先写了同一个请求的订单：唯一索引只让一个成功，另一个整个回滚，返回那一单的结果。
 func TestPurchaseUniqueConflict(t *testing.T) {
 	_, conn := open(t)
@@ -208,7 +252,10 @@ func TestPurchaseUniqueConflict(t *testing.T) {
 }
 
 // TestPurchaseUnderFaults 很多请求同时来，同一个请求重复发，提交的结果随机丢失、调用方随机取消。
-// 每个请求一直重试到有确定的结果，最后核对资产守恒，以及说成功的都有订单、说失败的都没有。
+// 每个请求一直重试到有确定的结果。验证的是幂等，不只是资产守恒（整个请求多做一遍，资产也是平的）：
+//   - 一个请求最多真正买成一次，每次调用返回的订单、总价、余额都一样；
+//   - 库里的订单和说成功的请求一个不多、一个不少，内容也一样，所以说失败的都没有订单；
+//   - 扣掉的币、增加的道具等于这些订单的合计（check）。
 func TestPurchaseUnderFaults(t *testing.T) {
 	link, conn := open(t)
 	const players, requests, senders, coins = 4, 40, 3, 1500
@@ -220,8 +267,11 @@ func TestPurchaseUnderFaults(t *testing.T) {
 
 	type key struct{ uid, requestID int64 }
 	var mu sync.Mutex
-	orders := map[key]int64{} // 说成功的请求和它的订单
+	orders := map[key]PurchaseResult{} // 说成功的请求和它的结果，Replayed 都清成 false
+	bought := map[key]int{}            // 真正买成（不是重放）的次数
+	poor := map[key]bool{}             // 说过钱不够的请求
 	counts := map[string]int{}
+	params := func(requestID int64) (item, count int32) { return int32(requestID%2 + 1), int32(requestID%5 + 1) }
 	count := func(what string) { mu.Lock(); counts[what]++; mu.Unlock() }
 
 	var wg sync.WaitGroup
@@ -231,7 +281,7 @@ func TestPurchaseUnderFaults(t *testing.T) {
 				r := rand.New(rand.NewPCG(seed, sender<<32|uint64(uid)))
 				for _, i := range r.Perm(requests) {
 					k := key{uid + 10, int64(i)}
-					item, n := int32(i%2+1), int32(i%5+1) // 同一个请求的参数总是一样
+					item, n := params(k.requestID) // 同一个请求的参数总是一样
 					for {
 						ctx, cancel := context.WithCancel(t.Context())
 						switch r.IntN(10) {
@@ -243,17 +293,24 @@ func TestPurchaseUnderFaults(t *testing.T) {
 						result, err := Purchase(ctx, k.uid, k.requestID, item, n)
 						cancel()
 						if err == nil {
-							mu.Lock()
-							if id, ok := orders[k]; ok && id != result.OrderID {
-								t.Errorf("请求 %v 有两单: %d 和 %d", k, id, result.OrderID)
-							}
-							orders[k] = result.OrderID
-							mu.Unlock()
 							count(fmt.Sprintf("成功 replayed=%v", result.Replayed))
+							mu.Lock()
+							if !result.Replayed {
+								bought[k]++
+							}
+							result.Replayed = false
+							if first, ok := orders[k]; ok && first != *result {
+								t.Errorf("请求 %v 前后两次的结果不一样: %+v 和 %+v", k, first, *result)
+							}
+							orders[k] = *result
+							mu.Unlock()
 							break
 						}
 						if errors.Is(err, ErrNotEnoughCoins) {
 							count("钱不够")
+							mu.Lock()
+							poor[k] = true
+							mu.Unlock()
 							break
 						}
 						switch {
@@ -278,18 +335,47 @@ func TestPurchaseUnderFaults(t *testing.T) {
 	if counts["结果未知"] == 0 || counts["成功 replayed=true"] == 0 || counts["钱不够"] == 0 {
 		t.Errorf("该遇到的情况没有都遇到: %v", counts)
 	}
+
+	sold := map[int64]int{} // 每个玩家应该有几单：按说成功的请求算，不能从库里数，那样多几单也看不出来
+	for k := range orders {
+		sold[k.uid]++
+	}
+	inDB := map[key]PurchaseResult{}
+	rows, err := conn.Query(t.Context(), `SELECT uid, request_id, item_id, count, id, cost, coins_after FROM pdbgen_purchase_example.purchase_order`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var k key
+	var item, n int32
+	var r PurchaseResult
+	if _, err := pgx.ForEachRow(rows, []any{&k.uid, &k.requestID, &item, &n, &r.OrderID, &r.Cost, &r.CoinsAfter}, func() error {
+		if wantItem, wantN := params(k.requestID); item != wantItem || n != wantN {
+			t.Errorf("请求 %v 要买 %d 个 %d，订单是 %d 个 %d", k, wantN, wantItem, n, item)
+		}
+		if first, ok := inDB[k]; ok { // 正常情况下唯一索引会拦住，这里不靠它
+			t.Errorf("请求 %v 在库里不止一单: 订单 %d 和 %d", k, first.OrderID, r.OrderID)
+		}
+		inDB[k] = r
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if !maps.Equal(orders, inDB) {
+		t.Errorf("说成功的请求和库里的订单不一样:\n%v\n%v", orders, inDB)
+	}
 	for uid := range int64(players) {
-		n := 0
-		for k, id := range orders {
-			if k.uid != uid+10 {
-				continue
+		check(t, conn, uid+10, coins, sold[uid+10])
+		for i := range int64(requests) {
+			k := key{uid + 10, i}
+			_, ok := orders[k]
+			// 这里没有充值，余额只会变少：钱不够的请求之后也买不成，所以每个请求只能有一种结局。
+			// 有充值时，先钱不够、后来成功是正常的（见 TestPurchase）
+			if ok == poor[k] {
+				t.Errorf("请求 %v 应该要么成功、要么钱不够: 成功 %v，钱不够 %v", k, ok, poor[k])
 			}
-			n++
-			var exists bool
-			if err := conn.QueryRow(t.Context(), `SELECT EXISTS (SELECT FROM pdbgen_purchase_example.purchase_order WHERE id = $1 AND uid = $2 AND request_id = $3)`, id, k.uid, k.requestID).Scan(&exists); err != nil || !exists {
-				t.Errorf("请求 %v 说成功了，库里没有订单 %d: %v", k, id, err)
+			if bought[k] > 1 {
+				t.Errorf("请求 %v 真的买了 %d 次", k, bought[k])
 			}
 		}
-		check(t, conn, uid+10, coins, n)
 	}
 }
