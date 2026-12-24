@@ -3,7 +3,7 @@
      改了这里要重新生成：go run ./gen/bean -schema ./internal/example/purchase/pdb.xml -->
 <pdb url="postgres://app:app@127.0.0.1:5432/gamedb?sslmode=disable"
      schema="pdbgen_purchase_example"
-     statementTimeoutMs="5000" lockTimeoutMs="3000" transactionTimeoutMs="5000">
+     statementTimeout="5s" lockTimeout="3s" transactionTimeout="5s">
     <bean name="Wallet">
         <variable name="id" type="int64"/>
         <variable name="uid" type="int64"/>

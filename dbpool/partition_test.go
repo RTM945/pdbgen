@@ -83,7 +83,7 @@ func seqs(ms []*ptable.ChatMessage) []int64 {
 }
 
 // TestCreatePartitions 第一次从 from 那天开始，几个实例同时建时每个分区只建一次、都不报错；之后只建缺的；
-// 改了 days 以后已有的不动，新的按新天数接着建。
+// 改了间隔以后已有的不动，新的按新天数接着建。
 func TestCreatePartitions(t *testing.T) {
 	setupPartitionTable(t)
 	day := utc(2026, 12, 22)

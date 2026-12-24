@@ -5,6 +5,7 @@ package fuzzschema
 import (
 	"slices"
 	"strings"
+	"time"
 
 	"pdbgen/readxml"
 )
@@ -111,7 +112,7 @@ func table(c *choices, bean *readxml.Bean, name string) readxml.Table {
 	if partitioned {
 		add("createdAt", "int64")
 		t.PrimaryKey = &readxml.PrimaryKey{Variable: pk + ",createdAt"}
-		t.Partition = &readxml.Partition{Variable: "createdAt", Days: 1 + c.pick(40)}
+		t.Partition = &readxml.Partition{Variable: "createdAt", Interval: time.Duration(1+c.pick(40)) * 24 * time.Hour}
 	}
 	if !partitioned && c.oneIn(4) {
 		t.Lock = names[c.pick(len(names))]

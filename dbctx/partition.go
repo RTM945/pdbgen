@@ -16,7 +16,7 @@ import (
 type PartitionedTable struct {
 	Schema string    // 已加引号："public"
 	Name   string    // 不带引号：chat_message。生成器保证是小写 snake_case
-	Days   int       // 几天一个分区
+	Days   int       // 几天一个分区（pdb.xml 的 interval 换成整天数）
 	Start  time.Time // 第一个分区从哪个零点对齐；零值 = 从第一次调用时 from 那天的 UTC 零点开始
 }
 
@@ -107,7 +107,7 @@ func (t PartitionedTable) missing(existing []span, from, to int64) []span {
 // floorMod 是 a 除以 b 的余数，总在 [0, b) 里。
 func floorMod(a, b int64) int64 { return ((a % b) + b) % b }
 
-// existing 从库里读父表现有各分区的时间段，按时间排序。不从分区名推：名字里没有结束时间，改过 days 就分不清。
+// existing 从库里读父表现有各分区的时间段，按时间排序。不从分区名推：名字里没有结束时间，改过间隔就分不清。
 func (t PartitionedTable) existing(ctx context.Context, tx SQLTx) []span {
 	const query = `SELECT pg_get_expr(c.relpartbound, c.oid) FROM pg_inherits i JOIN pg_class c ON c.oid = i.inhrelid WHERE i.inhparent = $1::text::regclass`
 	rows, err := tx.Query(ctx, query, t.sqlName())

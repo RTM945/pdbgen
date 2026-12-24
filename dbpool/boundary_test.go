@@ -197,7 +197,7 @@ func TestOpenGuards(t *testing.T) {
 }
 
 // TestOpenUsesPgxDefaults 只给连接串：其余各项用 pgx 的默认值。以前没写的属性被当成 0 覆盖上去，
-// poolHealthCheckPeriodMs 没写时 pgx 的后台 goroutine 会 panic，整个进程崩掉。
+// poolHealthCheckPeriod 没写时 pgx 的后台 goroutine 会 panic，整个进程崩掉。
 func TestOpenUsesPgxDefaults(t *testing.T) {
 	reopen(t, func(c *Config) { *c = Config{URL: c.URL} })
 
@@ -278,17 +278,17 @@ func TestNegativeConfigMeansUnset(t *testing.T) {
 	}
 }
 
-// TestSchemaConfig pdb.xml 的属性（毫秒）换算成 Config；没写的属性是 0，也就是用默认值。
+// TestSchemaConfig pdb.xml 的属性原样填进 Config；没写的属性是 0，也就是用默认值。
 func TestSchemaConfig(t *testing.T) {
 	c := SchemaConfig(&readxml.Schema{
-		URL: "postgres://x", PoolMaxConns: 9, PoolMaxConnLifetimeMs: 60_000,
-		StatementTimeoutMs: 1500, TransactionTimeoutMs: 5000, CommitTimeoutMs: 2000, SlowSQLMs: 200,
+		URL: "postgres://x", PoolMaxConns: 9, PoolMaxConnLifetime: time.Minute,
+		StatementTimeout: 1500 * time.Millisecond, TransactionTimeout: 5 * time.Second, CommitTimeout: 2 * time.Second, SlowSQL: 200 * time.Millisecond,
 		ShowSQL: true, AppName: "a",
 	})
 	if c.URL != "postgres://x" || c.MaxConns != 9 || c.MaxConnLifetime != time.Minute ||
 		c.StatementTimeout != 1500*time.Millisecond || c.TransactionTimeout != 5*time.Second ||
 		c.CommitTimeout != 2*time.Second || c.SlowSQL != 200*time.Millisecond || !c.ShowSQL || c.AppName != "a" {
-		t.Fatalf("换算不对: %+v", c)
+		t.Fatalf("填得不对: %+v", c)
 	}
 	if c.HealthCheckPeriod != 0 || c.MinConns != 0 || c.LockTimeout != 0 {
 		t.Fatalf("没写的属性应该是 0（用默认值），实际 %+v", c)

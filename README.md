@@ -75,8 +75,8 @@ err = logDB.WithTx(ctx, func(ctx context.Context) error {
 <?xml version="1.0" encoding="UTF-8"?>
 <pdb url="postgres://app:app@127.0.0.1:5432/gamedb?sslmode=disable"
      genOutput="./ptable" schema="public"
-     poolMaxConns="100" statementTimeoutMs="5000" lockTimeoutMs="1000" transactionTimeoutMs="5000"
-     showSQL="true" slowSQLMs="200" appName="lobby-svc">
+     poolMaxConns="100" statementTimeout="5s" lockTimeout="1s" transactionTimeout="5s"
+     showSQL="true" slowSQL="200ms" appName="lobby-svc">
 
     <bean name="RedEnvelope">
         <variable name="id" type="int64"/> 自增主键
@@ -98,7 +98,7 @@ err = logDB.WithTx(ctx, func(ctx context.Context) error {
 ```xml
 <table name="chat_message" bean="ChatMessage">
     <primaryKey variable="uid,npcId,seq,createdAt"/> 必须包含分区列
-    <partition variable="createdAt" days="30"/> 每 30 天一个分区
+    <partition variable="createdAt" interval="720h"/> 每 30 天一个分区（不是自然月），只能是 24h 的整数倍
 </table>
 ```
 
@@ -107,7 +107,9 @@ ptable.ChatMessageTable.CreatePartitions(ctx, now, now.AddDate(0, 3, 0)) // 在�
 ptable.ChatMessageTable.SelectByUidNpcId(ctx, uid, npcID).CreatedAtBetween(from, to).OrderBySeq().List() // 范围必填
 ```
 
-`showSQL` 会把参数（玩家的数据）写进日志，只在开发时打开；线上只配 `slowSQLMs`，记慢的、失败的语句，不带参数；慢的事务另记一条，带着和数据库交互了几次。
+`showSQL` 会把参数（玩家的数据）写进日志，只在开发时打开；线上只配 `slowSQL`，记慢的、失败的语句，不带参数；慢的事务另记一条，带着和数据库交互了几次。
+
+时长都是 Go 的 [time.ParseDuration](https://pkg.go.dev/time#ParseDuration) 写法（`200ms`、`1.5s`、`1m30s`、`1h`），必须带单位，不支持 `d`、`w`；不写或者写 `0` 用默认值。以前的 `*Ms` 属性和 `days` 已经去掉，怎么迁移见 [docs/design.md](docs/design.md) 变更记录 2026-12-24。
 
 属性写错、元素写错都会报错并指出行号。全部属性和生成规则见 [docs/design.md](docs/design.md) 第 4 节。
 
@@ -129,7 +131,7 @@ return dbctx.QueryList(ctx, dbctx.ReaderFromCtx(ctx, DBName), query, scanUserMem
 ```bash
 go run ./gen/bean -schema ./internal/example/pdb.xml           # 生成 ptable/<表名>.pdb.go，删掉不再需要的生成文件
 go run ./gen/ddl -schema ./internal/example/pdb.xml > ddl.sql  # 对照库里的结构生成增量 DDL（包在一个事务里），检查后手工执行
-go run ./gen/ddl -schema new.xml -base old.xml > ddl.sql   # 不连库：old.xml 建出来的库升到 new.xml 的增量
+go run ./gen/ddl -schema new.xml -base old.xml > ddl.sql   # 不连库：old.xml 建出来的库升到 new.xml 的增量（old.xml 也要是现在的写法）
 go run ./gen/ddl -schema ./internal/example/pdb.xml -base empty > ddl.sql   # 不连库：完整的建表语句
 ```
 

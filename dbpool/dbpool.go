@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"net"
 	"strings"
 	"sync/atomic"
@@ -68,6 +69,7 @@ type Config struct {
 	AppName string
 
 	// 拼进每个事务的 BEGIN（SET LOCAL），加不加锁的事务都生效，见 docs/design.md 第 3 节。
+	// 这三项和 ServerTransactionTimeout 按毫秒向上取整后下发，最多 2147483647ms（PostgreSQL 的上限），超过时 Open 报错。
 	StatementTimeout                time.Duration
 	IdleInTransactionSessionTimeout time.Duration
 	LockTimeout                     time.Duration
@@ -97,24 +99,23 @@ const defaultCommitTimeout = 30 * time.Second
 
 // SchemaConfig 取出 pdb.xml 根元素上的运行时参数。没写的属性是 0，表示用默认值（见 Config）。
 func SchemaConfig(s *readxml.Schema) Config {
-	ms := func(n int) time.Duration { return time.Duration(n) * time.Millisecond }
 	return Config{
 		URL:                             s.URL,
 		Name:                            s.Name,
 		MaxConns:                        s.PoolMaxConns,
 		MinConns:                        s.PoolMinConns,
-		MaxConnLifetime:                 ms(s.PoolMaxConnLifetimeMs),
-		MaxConnIdleTime:                 ms(s.PoolMaxConnIdleTimeMs),
-		HealthCheckPeriod:               ms(s.PoolHealthCheckPeriodMs),
+		MaxConnLifetime:                 s.PoolMaxConnLifetime,
+		MaxConnIdleTime:                 s.PoolMaxConnIdleTime,
+		HealthCheckPeriod:               s.PoolHealthCheckPeriod,
 		AppName:                         s.AppName,
-		StatementTimeout:                ms(s.StatementTimeoutMs),
-		IdleInTransactionSessionTimeout: ms(s.IdleInTransactionSessionTimeoutMs),
-		LockTimeout:                     ms(s.LockTimeoutMs),
-		TransactionTimeout:              ms(s.TransactionTimeoutMs),
-		ServerTransactionTimeout:        ms(s.ServerTransactionTimeoutMs),
-		CommitTimeout:                   ms(s.CommitTimeoutMs),
+		StatementTimeout:                s.StatementTimeout,
+		IdleInTransactionSessionTimeout: s.IdleInTransactionSessionTimeout,
+		LockTimeout:                     s.LockTimeout,
+		TransactionTimeout:              s.TransactionTimeout,
+		ServerTransactionTimeout:        s.ServerTransactionTimeout,
+		CommitTimeout:                   s.CommitTimeout,
 		ShowSQL:                         s.ShowSQL,
-		SlowSQL:                         ms(s.SlowSQLMs),
+		SlowSQL:                         s.SlowSQL,
 	}
 }
 
@@ -123,6 +124,20 @@ func (c Config) poolConfig() (*pgxpool.Config, error) {
 	if c.ServerTransactionTimeout > 0 && c.TransactionTimeout > 0 && c.ServerTransactionTimeout <= c.TransactionTimeout {
 		return nil, fmt.Errorf("dbpool: ServerTransactionTimeout %v must be greater than TransactionTimeout %v",
 			c.ServerTransactionTimeout, c.TransactionTimeout)
+	}
+
+	for _, t := range []struct {
+		name string
+		d    time.Duration
+	}{
+		{"StatementTimeout", c.StatementTimeout},
+		{"IdleInTransactionSessionTimeout", c.IdleInTransactionSessionTimeout},
+		{"LockTimeout", c.LockTimeout},
+		{"ServerTransactionTimeout", c.ServerTransactionTimeout},
+	} {
+		if ceilMillis(t.d) > maxServerTimeoutMillis {
+			return nil, fmt.Errorf("dbpool: %s %v is over the PostgreSQL limit of %dms", t.name, t.d, maxServerTimeoutMillis)
+		}
 	}
 
 	pc, err := pgxpool.ParseConfig(c.URL)
@@ -218,11 +233,24 @@ func Init(ctx context.Context, pdb *readxml.Schema) error {
 	return Open(ctx, SchemaConfig(pdb))
 }
 
+// maxServerTimeoutMillis 是 PostgreSQL 里 statement_timeout 等四个超时参数的上限（int32 的毫秒数）。
+const maxServerTimeoutMillis = math.MaxInt32
+
+// ceilMillis 把 d 换成毫秒，向上取整：PostgreSQL 里 0 表示不限，不足 1ms 的超时不能变成 0。
+// 先除再看余数，不先加：接近上限的 d 加了会溢出。
+func ceilMillis(d time.Duration) int64 {
+	ms := d.Milliseconds()
+	if d%time.Millisecond > 0 {
+		ms++
+	}
+	return ms
+}
+
 // buildBeginSQL 拼出每个事务的开头：BEGIN 加上 SET LOCAL。隔离级别写明，不用库、角色的默认值：等到咨询锁之后要读到
 // 前一个持有者提交的数据，只有 READ COMMITTED 每条语句重新取快照才行（docs/design.md 第 3 节）。不带参数的 Exec 走简单协议，
 // 多条语句一次往返发完——所以无论加不加锁，这几个超时都生效，也不多花往返。
 // transaction_timeout 在事务里 SET LOCAL 时从这一刻开始计时（PG 18 实测），和从 BEGIN 算只差这一次往返。
-// 超时按毫秒向上取整：PostgreSQL 里 0 表示不限，不足 1ms 的超时不能变成 0。
+// 超时按毫秒向上取整（ceilMillis）。
 func buildBeginSQL(statementTimeout, idleInTransactionSessionTimeout, lockTimeout, transactionTimeout time.Duration) string {
 	var b strings.Builder
 	b.WriteString("BEGIN ISOLATION LEVEL READ COMMITTED")
@@ -236,7 +264,7 @@ func buildBeginSQL(statementTimeout, idleInTransactionSessionTimeout, lockTimeou
 		{"transaction_timeout", transactionTimeout},
 	} {
 		if s.d > 0 {
-			fmt.Fprintf(&b, "; SET LOCAL %s = %d", s.name, (s.d+time.Millisecond-1)/time.Millisecond)
+			fmt.Fprintf(&b, "; SET LOCAL %s = %d", s.name, ceilMillis(s.d))
 		}
 	}
 	return b.String()

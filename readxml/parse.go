@@ -8,6 +8,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // LoadSchema 读 pdb.xml。不认识的元素和属性、写不对的值都报错，带上 文件:行号，一次全部报出来：
@@ -107,25 +108,25 @@ func (p *parser) schema(root *node) *Schema {
 		return s
 	}
 	p.attrs(root, map[string]any{
-		"url":                               &s.URL,
-		"name":                              &s.Name,
-		"genOutput":                         &s.GenOutput,
-		"schema":                            &s.Schema,
-		"package":                           &s.Package,
-		"poolMaxConns":                      &s.PoolMaxConns,
-		"poolMinConns":                      &s.PoolMinConns,
-		"poolMaxConnLifetimeMs":             &s.PoolMaxConnLifetimeMs,
-		"poolMaxConnIdleTimeMs":             &s.PoolMaxConnIdleTimeMs,
-		"poolHealthCheckPeriodMs":           &s.PoolHealthCheckPeriodMs,
-		"statementTimeoutMs":                &s.StatementTimeoutMs,
-		"idleInTransactionSessionTimeoutMs": &s.IdleInTransactionSessionTimeoutMs,
-		"lockTimeoutMs":                     &s.LockTimeoutMs,
-		"transactionTimeoutMs":              &s.TransactionTimeoutMs,
-		"serverTransactionTimeoutMs":        &s.ServerTransactionTimeoutMs,
-		"commitTimeoutMs":                   &s.CommitTimeoutMs,
-		"showSQL":                           &s.ShowSQL,
-		"slowSQLMs":                         &s.SlowSQLMs,
-		"appName":                           &s.AppName,
+		"url":                             &s.URL,
+		"name":                            &s.Name,
+		"genOutput":                       &s.GenOutput,
+		"schema":                          &s.Schema,
+		"package":                         &s.Package,
+		"poolMaxConns":                    &s.PoolMaxConns,
+		"poolMinConns":                    &s.PoolMinConns,
+		"poolMaxConnLifetime":             &s.PoolMaxConnLifetime,
+		"poolMaxConnIdleTime":             &s.PoolMaxConnIdleTime,
+		"poolHealthCheckPeriod":           &s.PoolHealthCheckPeriod,
+		"statementTimeout":                &s.StatementTimeout,
+		"idleInTransactionSessionTimeout": &s.IdleInTransactionSessionTimeout,
+		"lockTimeout":                     &s.LockTimeout,
+		"transactionTimeout":              &s.TransactionTimeout,
+		"serverTransactionTimeout":        &s.ServerTransactionTimeout,
+		"commitTimeout":                   &s.CommitTimeout,
+		"showSQL":                         &s.ShowSQL,
+		"slowSQL":                         &s.SlowSQL,
+		"appName":                         &s.AppName,
 	})
 	for _, c := range root.children {
 		switch c.name {
@@ -190,7 +191,7 @@ func (p *parser) table(n *node) Table {
 			t.Indexes = append(t.Indexes, ix)
 		case "partition":
 			pt := &Partition{Line: c.line}
-			p.attrs(c, map[string]any{"variable": &pt.Variable, "days": &pt.Days, "start": &pt.Start}, "variable", "days")
+			p.attrs(c, map[string]any{"variable": &pt.Variable, "interval": &pt.Interval, "start": &pt.Start}, "variable", "interval")
 			p.leaf(c)
 			if t.Partition != nil {
 				p.errorf(c.line, "<table name=%q> has more than one <partition>", t.Name)
@@ -211,9 +212,9 @@ func (p *parser) leaf(n *node) {
 	}
 }
 
-// attrs 把 n 的属性解析进 fields 里对应的变量（*string、*bool、*int、*int32、*int64）。
+// attrs 把 n 的属性解析进 fields 里对应的变量（*string、*bool、*int32、*int64、*time.Duration）。
 // 不认识的、重复的属性和解析不了的值记错误；required 里的属性必须写，而且不能为空。
-// 和 encoding/xml 一样，值两边的空白去掉，空值是零值。
+// 和 encoding/xml 一样，值两边的空白去掉，空值是零值；时长例外，写了就不能为空（parseDuration）。
 func (p *parser) attrs(n *node, fields map[string]any, required ...string) {
 	seen := make(map[string]bool, len(n.attrs))
 	for _, a := range n.attrs {
@@ -241,12 +242,15 @@ func (p *parser) attrs(n *node, fields map[string]any, required ...string) {
 			if v != "" {
 				*dst, err = strconv.ParseBool(v)
 			}
-		case *int:
-			*dst, err = parseInt[int](v, strconv.IntSize)
 		case *int32:
 			*dst, err = parseInt[int32](v, 32)
 		case *int64:
 			*dst, err = parseInt[int64](v, 64)
+		case *time.Duration:
+			if *dst, err = parseDuration(v); err != nil {
+				p.errorf(n.line, "<%s> attribute %s=%q is not a valid duration: %v", n.name, name, a.Value, err)
+				continue
+			}
 		default:
 			panic(fmt.Sprintf("readxml: attribute %s has unsupported type %T", name, dst))
 		}
@@ -261,12 +265,29 @@ func (p *parser) attrs(n *node, fields map[string]any, required ...string) {
 	}
 }
 
-func parseInt[T int | int32 | int64](v string, bits int) (T, error) {
+func parseInt[T int32 | int64](v string, bits int) (T, error) {
 	if v == "" {
 		return 0, nil
 	}
 	n, err := strconv.ParseInt(v, 10, bits)
 	return T(n), err
+}
+
+// parseDuration 解析 time.ParseDuration 写法的时长。没有单位的数字（0 除外）不猜单位，报错；负数、空值也报错：
+// 不想设就不写这个属性。
+func parseDuration(v string) (time.Duration, error) {
+	const usage = "use a Go duration such as 200ms, 5s or 1h30m"
+	if v == "" {
+		return 0, errors.New("the value is empty; " + usage + ", or remove the attribute")
+	}
+	d, err := time.ParseDuration(v)
+	if err != nil {
+		return 0, fmt.Errorf("%s; %s", strings.TrimPrefix(err.Error(), "time: "), usage)
+	}
+	if d < 0 {
+		return 0, errors.New("it must not be negative")
+	}
+	return d, nil
 }
 
 func kindOf(dst any) string {
