@@ -25,12 +25,14 @@ go run ./gen/ddl -schema ./internal/example/pdb.xml > ddl.sql
 go run ./gen/ddl -schema new/pdb.xml -base old/pdb.xml > ddl.sql
 
 # 测试。dbpool 的集成测试连 pdb.xml 里那套 PG（见 README 的 docker 命令）：
-# 连不上默认 skip；PDBGEN_REQUIRE_DB=1 时直接失败，确认改动真的在库上跑过时用它
+# 连不上默认 skip；PDBGEN_REQUIRE_DB=1 时直接失败，确认改动真的在库上跑过时用它。
+# 平时开发用这个：代码、环境变量和参数都没变的包，go test 直接给出上次的结果（显示 (cached)），不会真的跑，数据库变了它也不知道
 go test ./...
-PDBGEN_REQUIRE_DB=1 go test ./...
+# 正式验收（下面的 -race、模型测试、长跑也一样）：都加 -count=1，保证真的跑了一遍。基准和 fuzz 没有缓存，不用加
+PDBGEN_REQUIRE_DB=1 go test -count=1 ./...
 
 # 竞态检测需要 cgo 和 gcc（本机是 MSYS2 UCRT64，在 C:\msys64\ucrt64\bin）。改了并发相关的代码一定要跑
-CGO_ENABLED=1 PDBGEN_REQUIRE_DB=1 go test -race ./...
+CGO_ENABLED=1 PDBGEN_REQUIRE_DB=1 go test -race -count=1 ./...
 
 # 往返次数和网络延迟的影响（TCP 代理加延迟）：-bench RTT；并发：-bench Requests
 # 基准（连库）：数字记在 design.md 1.2，改了 Procedure / flush / 日志的路径要重跑并更新
@@ -38,9 +40,10 @@ go test ./dbpool ./internal/example/ptable -run '^$' -bench . -benchmem
 
 # 平时的 go test 只跑很短的随机测试。改了事务、身份表、脏标记之后多跑一会儿模型测试（失败时用 PDBGEN_MODEL_SEED 复现），
 # 改了模板或校验之后跑 fuzz；长跑带故障注入，时长自己定
-PDBGEN_REQUIRE_DB=1 PDBGEN_MODEL_TIME=60s go test ./dbpool -run TestEntityModel
+PDBGEN_REQUIRE_DB=1 PDBGEN_MODEL_TIME=60s go test ./dbpool -run TestEntityModel -count=1
 go test ./gen/bean -run '^$' -fuzz '^FuzzGenerate$' -fuzztime 60s -fuzzminimizetime 20x    # 还有 ./gen/ddl FuzzGenerateDDL、./readxml FuzzParseSchema
-PDBGEN_REQUIRE_DB=1 PDBGEN_SOAK=1h go test ./dbpool -run TestSoak -timeout 0 -v
+# 长跑的 -timeout 比时长多 5 分钟：不写是 10 分钟；写 0 的话真的卡死时没有东西能结束它
+PDBGEN_REQUIRE_DB=1 PDBGEN_SOAK=1h go test ./dbpool -run TestSoak -count=1 -timeout 65m -v    # 只核对资产两边相等，发现不了整个请求多做一遍，那个靠 purchase 的 TestPurchaseUnderFaults
 ```
 
 两个生成器的 `-schema` 默认值是 `./pdb.xml`。`genOutput` 相对 pdb.xml 所在的目录，在哪个目录下运行都一样。不提交编出来的生成器（`.gitignore` 忽略 `*.exe`）：用 pdbgen 的项目在自己的 go.mod 里登记成工具，版本跟着 go.mod 走——`go get -tool pdbgen/gen/bean pdbgen/gen/ddl`，之后 `go tool bean -schema app/pdb.xml`、`go tool ddl -schema app/pdb.xml`。改了模板或运行时接口（`dbctx.Flusher` 等）要重新生成用到 pdbgen 的项目的 `ptable`，否则旧的生成代码编不过（go_pg_test 还在用它 `bin/` 下拷贝的旧 exe）。

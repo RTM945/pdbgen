@@ -165,6 +165,6 @@ docker exec -it my-postgres psql -U app -d gamedb
 
 要经过 pgBouncer 时，怎么起、第三方 SQL 工具登录要的 SQL、框架这边要注意什么，见 [docs/pgbouncer.md](docs/pgbouncer.md)。
 
-`go test ./...` 连上面这套库跑集成测试，连不上时跳过；`PDBGEN_REQUIRE_DB=1 go test ./...` 连不上直接失败。
+`go test ./...` 连上面这套库跑集成测试，连不上时跳过；`PDBGEN_REQUIRE_DB=1 go test -count=1 ./...` 连不上直接失败，并且不用上次缓存的结果，正式验收用它。
 
 语义、技术选型、生成器规则、已知缺口和变更记录见 [docs/design.md](docs/design.md)；怎么改这个仓库见 [CLAUDE.md](CLAUDE.md)。
