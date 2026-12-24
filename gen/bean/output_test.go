@@ -199,7 +199,7 @@ func TestVectorColumnErrors(t *testing.T) {
   </bean>
   <table name="b" bean="B">
     <primaryKey variable="uid,createdAt"/>
-    <partition variable="createdAt" days="30"/>
+    <partition variable="createdAt" interval="720h"/>
   </table>
 </pdb>`))
 	if err == nil {

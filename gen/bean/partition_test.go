@@ -16,7 +16,7 @@ func partitionXML(bean, extra string) string {
   </bean>
   <table name="msg" bean="Msg">
     <primaryKey variable="uid,seq,createdAt"/>
-    <partition variable="createdAt" days="30"/>` + extra + `
+    <partition variable="createdAt" interval="720h"/>` + extra + `
   </table>
 </pdb>`
 }
@@ -57,13 +57,17 @@ func TestGeneratePartitionedTable(t *testing.T) {
 	}
 }
 
-// TestGeneratePartitionPeriod days、start 写进 CreatePartitions；没写 start 就没有这个字段。
+// TestGeneratePartitionPeriod interval（换成天数）、start 写进 CreatePartitions；没写 start 就没有这个字段。
 func TestGeneratePartitionPeriod(t *testing.T) {
 	src := partitionXML("", "")
 	got := generate(t, parseSchema(t, src))
 	mustContain(t, got, "每 30 天一个分区", "Days:   30,\n\t\t}, from, to)")
-	got = generate(t, parseSchema(t, strings.Replace(src, `days="30"`, `days="7" start="2026-01-05T00:00:00+08:00"`, 1)))
+	got = generate(t, parseSchema(t, strings.Replace(src, `interval="720h"`, `interval="168h" start="2026-01-05T00:00:00+08:00"`, 1)))
 	mustContain(t, got, "Days:   7,\n\t\t\tStart:  time.Unix(1767542400, 0), // 2026-01-05T00:00:00+08:00\n")
+	for interval, days := range map[string]string{"24h": "1", "87840h": "3660"} {
+		got = generate(t, parseSchema(t, strings.Replace(src, "720h", interval, 1)))
+		mustContain(t, got, "每 "+days+" 天一个分区", "Days:   "+days+",\n")
+	}
 }
 
 // TestGeneratePartitionedTableRejects 分区表写错时带行号报错；没有 <partition> 的表照旧只接受自增主键。
@@ -73,7 +77,8 @@ func TestGeneratePartitionedTableRejects(t *testing.T) {
 		{"主键没有分区列", strings.Replace(ok, "uid,seq,createdAt", "uid,seq", 1), `pdb.xml:9: table "msg": the primary key of a partitioned table must include the partition column`},
 		{"唯一索引没有分区列", partitionXML("", `
     <index variable="seq" unique="true"/>`), `pdb.xml:11: table "msg": unique index (seq) of a partitioned table`},
-		{"普通表写复合主键", strings.Replace(ok, `<partition variable="createdAt" days="30"/>`, "", 1), `primary key "uid,seq,createdAt" is not in the bean`},
+		{"间隔不是整天", strings.Replace(ok, "720h", "36h", 1), `pdb.xml:10: table "msg": <partition> interval=36h0m0s must be a multiple of 24h, from 24h to 87840h`},
+		{"普通表写复合主键", strings.Replace(ok, `<partition variable="createdAt" interval="720h"/>`, "", 1), `primary key "uid,seq,createdAt" is not in the bean`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if _, err := generateAll(parseSchema(t, tc.src)); err == nil || !strings.Contains(err.Error(), tc.want) {

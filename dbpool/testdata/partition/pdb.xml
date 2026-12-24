@@ -12,7 +12,7 @@
     </bean>
     <table name="chat_message" bean="ChatMessage">
         <primaryKey variable="uid,npcId,seq,createdAt"/>
-        <partition variable="createdAt" days="30"/>
+        <partition variable="createdAt" interval="720h"/>
         <index variable="uid,createdAt"/> 含分区列
         <index variable="npcId"/> 不含分区列：ListByNpcId 要另外给范围
         <index variable="uid" where="favorEvent=true" method="FavorEventByUid"/>

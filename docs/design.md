@@ -58,7 +58,7 @@ pdbgen 是面向游戏服务端的 PostgreSQL 数据访问框架：`pdb.xml` 定
 `BenchmarkRequests` 是几个 goroutine 不停地发玩家请求（try 锁、读一行、改一行），只数提交成功的：1000 个玩家时 16 个 goroutine 约 12000 次/秒（P50 1.2ms、P99 4.6ms），128 个约 17000 次/秒（P50 6.6ms、P99 15ms）；都抢同一个玩家时 97% 以上立即返回"忙"。这是库和客户端挤在 4 个 CPU 上的数字，不能当成线上的容量。
 
 - 登记、快照、扫描脏记录的开销和行数成正比，每行约 0.3µs、0.5 KB：一次请求碰几十行时不到一次往返的零头。`GetAll` 几万行会有几十 MB 的快照，所以只用在小表上。
-- 有一部分分配是 COMMIT 的上限（第 3 节）：一个带期限的 ctx，以及 pgx 为可取消的 ctx 起的 watcher。配了 `transactionTimeoutMs` 的服务，每条语句本来就带这份开销。直接给底层连接设 deadline 可以省掉它，但 pgxpool 的 `Commit` 在内部就把连接还回池里，事后再清 deadline 会和下一个借到这条连接的请求冲突，所以没有这样做。
+- 有一部分分配是 COMMIT 的上限（第 3 节）：一个带期限的 ctx，以及 pgx 为可取消的 ctx 起的 watcher。配了 `transactionTimeout` 的服务，每条语句本来就带这份开销。直接给底层连接设 deadline 可以省掉它，但 pgxpool 的 `Commit` 在内部就把连接还回池里，事后再清 deadline 会和下一个借到这条连接的请求冲突，所以没有这样做。
 - 级别不输出时 SQL 日志不格式化。
 - `BenchmarkRTT` 在测试程序和 PostgreSQL 之间加上 0.2～5ms 的延迟，跑各种写法：耗时基本等于往返次数乘以延迟。往返 1ms 时，持锁读改一行是 4 次往返、约 6ms；逐条插入 100 行约 150ms，`InsertAll` 约 6ms。
 - 想降低延迟就减少往返：BEGIN 和加锁合并成一次（第 3 节）；同一个事务里按主键再查走身份表、不发 SELECT（2.1）；所有修改在提交前合并成一个 Batch；循环里逐个查、逐条插的换成 `ListByIds`、`batch="true"` 的查询、`InsertAll`（第 4 节）。最少是 4 次：BEGIN 加锁、SELECT、flush、COMMIT。flush 和 COMMIT 不合并：要先核对每条 UPDATE 命中了行、ctx 没有到期，才能提交。
@@ -262,19 +262,27 @@ b.SetTotal(42)
 
 - **再连别的库**：`dbpool.New(ctx, Config) (*DB, error)` 开一个句柄，`DB` 的 `Procedure` / `WithTx` / `Query` / `Close` / `Stats` 和包级函数一样，各用各的连接池和参数。每个 `pdb.xml` 写一个不同的 `name`（只连一个库可以不写），`Config.Name` 取它；生成器把它生成成包里的常量 `DBName`（文件 `pdb.pdb.go`）。事务和 `Query` 放进 ctx 的连接池都记着自己是哪个库开的，`dbctx.SQLTxFromCtx(ctx, db)` / `ReaderFromCtx(ctx, db)` 按库名取，对不上直接 panic（误用，见 2.7）：否则在 A 库的事务里查 B 库的表，SQL 会发到 A 库上，到运行时才报"表不存在"，同名的表还会读写错。生成的 `GetById` 先取事务、再查缓存，同理。不同库的事务不能嵌套（`ErrNestedTransaction`），也不会一起提交。
 
-- **时间一律是毫秒**：`pdb.xml` 里的时间属性都以 `Ms` 结尾。
-- **零值用默认值**：`Config`（以及 `pdb.xml`）里没写的连接池参数沿用 pgx 的默认值（连接串里的 `pool_max_conns` 等参数照常生效），只有写了的才覆盖。负数当没写；`MinConns` 大于 `MaxConns` 时 `Open` 报错。以前没写的属性被当成 0 覆盖上去：`poolHealthCheckPeriodMs` 没写时 pgx 的后台 goroutine 会 panic，整个进程崩掉；`poolMaxConnLifetimeMs` 没写时连接永不过期。
-- `statementTimeoutMs` / `idleInTransactionSessionTimeoutMs` / `lockTimeoutMs` 拼进 BEGIN：`BEGIN ISOLATION LEVEL READ COMMITTED; SET LOCAL statement_timeout = ...; ...`。不带参数的 Exec 走简单协议，一次往返发完，所以**每个事务都有这三个超时**，加不加锁都一样，也不多花往返。拿咨询锁的语句也拼在同一条消息的最后，这三个超时对它同样生效。不足 1ms 的超时按 1ms 下发（PostgreSQL 里 0 表示不限）。
-- `transactionTimeoutMs` 是客户端预算：一次 `Procedure`（BEGIN 到 COMMIT 前）或一次 `dbpool.Query` 回调的总时长上限。超过时返回 `ErrTimeout`（同时满足 `errors.Is(err, context.DeadlineExceeded)`）；调用方自己的 ctx 到期或被取消时不带 `ErrTimeout`，调用方能分清"服务端慢了"和"客户端走了"。ctx 到期时 pgx 立刻返回、关掉这条连接，并在后台另开一条连接发 CancelRequest，服务端正在跑的语句随之停下（直连实测在 0.1 秒左右）。取消请求**不保证送达**（网络断了、连不上新连接），兜底仍然靠 `statement_timeout`。
-- `serverTransactionTimeoutMs`（`Config.ServerTransactionTimeout`）是服务端的兜底：PG 17+ 的 `transaction_timeout`，和另外三个一起拼进 BEGIN。客户端预算到期后，取消请求没送到时服务端的事务可能还在跑，`statement_timeout` 管不住"每条都不慢、加起来很慢"，也管不住语句之间的空闲；有了它，服务端的事务也有总时长上限。注意：
-    - 它超时是**断开整个会话**（FATAL，SQLSTATE 25P04），不是取消语句。经过 pgBouncer 时，pgBouncer 到 PG 的那条连接会被关掉，所以它只做兜底，必须**大于** `transactionTimeoutMs`（否则 `Open` 报错），让调用方先拿到 `ErrTimeout`。
+- **时长一律是 Go 的写法**：`pdb.xml` 里的时长属性（下面这 10 个和 `<partition>` 的 `interval`）用 `time.ParseDuration` 解析：`300µs`、`200ms`、`1.5s`、`1m30s`、`1h`。必须带单位，不支持 `d`、`w`、月、年；没有单位的数字（`0` 除外）、负数、写了但是空的值、溢出都报错，不猜单位。`Config` 里拿到的就是解析出来的 `time.Duration`，不丢精度。
+
+    | 属性 | 不写或写 `0` 时 |
+    |---|---|
+    | `poolMaxConnLifetime`、`poolMaxConnIdleTime`、`poolHealthCheckPeriod` | 用连接串里的参数，也没有就用 pgx 的默认值 |
+    | `statementTimeout`、`idleInTransactionSessionTimeout`、`lockTimeout`、`serverTransactionTimeout` | 不下发，用库、角色的设置 |
+    | `transactionTimeout` | 客户端不另外限时 |
+    | `commitTimeout` | COMMIT、ROLLBACK 最多等 30s |
+    | `slowSQL` | 不记慢 SQL（`showSQL` 照常） |
+- **零值用默认值**：`Config`（以及 `pdb.xml`）里没写的连接池参数沿用 pgx 的默认值（连接串里的 `pool_max_conns` 等参数照常生效），只有写了的才覆盖。负数当没写；`MinConns` 大于 `MaxConns` 时 `Open` 报错。以前没写的属性被当成 0 覆盖上去：`poolHealthCheckPeriod` 没写时 pgx 的后台 goroutine 会 panic，整个进程崩掉；`poolMaxConnLifetime` 没写时连接永不过期。
+- `statementTimeout` / `idleInTransactionSessionTimeout` / `lockTimeout` 拼进 BEGIN：`BEGIN ISOLATION LEVEL READ COMMITTED; SET LOCAL statement_timeout = ...; ...`。不带参数的 Exec 走简单协议，一次往返发完，所以**每个事务都有这三个超时**，加不加锁都一样，也不多花往返。拿咨询锁的语句也拼在同一条消息的最后，这三个超时对它同样生效。这三个和 `serverTransactionTimeout` 下发时换成整数毫秒，向上取整（`300µs` 是 1，`1.5ms` 是 2）：PostgreSQL 里 0 表示不限，不足 1ms 的不能变成 0。取整后超过 PostgreSQL 的上限 2147483647ms（约 24.8 天）时 `Open` 报错，写明是哪一项；别的时长没有这个上限。
+- `transactionTimeout` 是客户端预算：一次 `Procedure`（BEGIN 到 COMMIT 前）或一次 `dbpool.Query` 回调的总时长上限。超过时返回 `ErrTimeout`（同时满足 `errors.Is(err, context.DeadlineExceeded)`）；调用方自己的 ctx 到期或被取消时不带 `ErrTimeout`，调用方能分清"服务端慢了"和"客户端走了"。ctx 到期时 pgx 立刻返回、关掉这条连接，并在后台另开一条连接发 CancelRequest，服务端正在跑的语句随之停下（直连实测在 0.1 秒左右）。取消请求**不保证送达**（网络断了、连不上新连接），兜底仍然靠 `statement_timeout`。
+- `serverTransactionTimeout`（`Config.ServerTransactionTimeout`）是服务端的兜底：PG 17+ 的 `transaction_timeout`，和另外三个一起拼进 BEGIN。客户端预算到期后，取消请求没送到时服务端的事务可能还在跑，`statement_timeout` 管不住"每条都不慢、加起来很慢"，也管不住语句之间的空闲；有了它，服务端的事务也有总时长上限。注意：
+    - 它超时是**断开整个会话**（FATAL，SQLSTATE 25P04），不是取消语句。经过 pgBouncer 时，pgBouncer 到 PG 的那条连接会被关掉，所以它只做兜底，必须**大于** `transactionTimeout`（比较原始的时长，不是取整后的毫秒；否则 `Open` 报错），让调用方先拿到 `ErrTimeout`。
     - 默认 0 不下发：PG 17 之前没有这个参数，下发了每个事务都会因为 42704 失败。
     - 在事务里 `SET LOCAL` 时，从设置的那一刻开始计时，语句之间的空闲也算（PG 18 实测）。比从 BEGIN 开始算晚的只是同一次往返里的时间。
 - `dbpool.Query` 没有事务，`SET LOCAL` 管不到。预算到期时同样靠 CancelRequest 停下服务端的语句；要兜底，用角色级设置 `ALTER ROLE app SET statement_timeout = '5s'`（经过 pgBouncer 事务池也生效；放在连接参数里会被 pgBouncer 拒绝）。PG 17+ 也可以在角色上设 `transaction_timeout`，它同样管自动提交的单条语句；事务里的 `SET LOCAL` 会覆盖它。
-- **不写 `transactionTimeoutMs` 时，等池里的连接没有上限**：连接被占满时请求一直排队，直到调用方自己的 ctx 到期。线上要写。
+- **不写 `transactionTimeout` 时，等池里的连接没有上限**：连接被占满时请求一直排队，直到调用方自己的 ctx 到期。线上要写。
 - **预算是协作式的**：框架不会打断 `fn`。`fn` 返回后、flush 后各看一次 ctx，到期或者取消了就回滚，不发 COMMIT；`dbpool.Query` 的回调返回后同样看一次。`fn` 自己返回了错误时，返回的是它的错误。
 - **COMMIT 报错时分两种**。确定没有提交，按回滚处理（恢复内存、执行 AfterRollback、返回原错误）：事务之前已经出错，COMMIT 被当成 ROLLBACK；PostgreSQL 在 COMMIT 时报 `ERROR`（延迟约束 23503 / 23505、延迟触发器、串行化失败 40001）；发 COMMIT 之前连接就已经断了，没有发出去。其余都是 `ErrCommitUnknown`，包括 `FATAL`，SQLSTATE `08007`、`40003`（这两个的意思就是"结果未知"），以及 pgBouncer 自己报的错（它不带 PostgreSQL 的 `V` 字段，说明不了事务的结果）。有没有发出去是框架发之前自己看连接的状态，不用 `pgconn.SafeToRetry`：等结果时连接断开，pgx 报的也是 `conn closed`、也说可以放心重试，这时数据库可能已经提交了（`TestCommitResponseLost`）。
-- `COMMIT` 一旦发出，就不受预算和调用方取消的影响：要等到结果，避免"客户端不知道提交成功没有"导致重试重复发放。但最多等 `commitTimeoutMs`（`Config.CommitTimeout`，默认 30s）：网络半断时 pgx 会一直等到 TCP 超时（Linux 默认十几分钟），请求和连接都挂在那里。等不到结果（超时或连接断开）返回 `ErrCommitUnknown`：可能提交了也可能没有，内存对象不回滚，两种钩子都不执行。ROLLBACK 同样最多等这么久，等不到就关掉连接，由服务端回滚。
+- `COMMIT` 一旦发出，就不受预算和调用方取消的影响：要等到结果，避免"客户端不知道提交成功没有"导致重试重复发放。但最多等 `commitTimeout`（`Config.CommitTimeout`，默认 30s）：网络半断时 pgx 会一直等到 TCP 超时（Linux 默认十几分钟），请求和连接都挂在那里。等不到结果（超时或连接断开）返回 `ErrCommitUnknown`：可能提交了也可能没有，内存对象不回滚，两种钩子都不执行。ROLLBACK 同样最多等这么久，等不到就关掉连接，由服务端回滚。
 - 咨询锁是**替代 `SELECT ... FOR UPDATE` 的行级串行手段**，在事务开头获取（见 3.1）。玩家请求用 try 版，GM/RPC 写请求用阻塞版（README）。单 bigint 和双 int32 是两个互不重叠的 key 空间。
 
 - **事务固定是 READ COMMITTED**，写在 BEGIN 里，不用库、角色的默认值，也没有配置项。咨询锁靠它才有意义：READ COMMITTED 每条语句重新取快照，等到锁之后的查询能看到前一个持有者提交的数据。REPEATABLE READ 和 SERIALIZABLE 的快照在事务的第一条查询就定了，也就是拿锁那条，那时前一个持有者还没提交：等到了锁读到的仍是旧值，"没有才插"会插两次，而且两个事务都提交成功（`TestLockWaitReadsCommitted`）。
@@ -290,7 +298,7 @@ b.SetTotal(42)
 ```go
 type ProcedureOptions struct {
     Lock    LockSpec      // 零值 = 不加锁
-    Timeout time.Duration // <=0 表示只用 pdb.xml 的 transactionTimeoutMs
+    Timeout time.Duration // <=0 表示只用 pdb.xml 的 transactionTimeout
 }
 
 func Procedure(ctx context.Context, opts ProcedureOptions, fn func(context.Context) error) error
@@ -307,7 +315,7 @@ Procedure(ctx, ProcedureOptions{Lock: AdvisoryLock2(ns, id)}, fn)      // 双 in
 
 返回值：`nil` 表示提交成功；`fn` 的错误、SQL 错误（2.4）、flush 失败、COMMIT 确定没有提交的错误原样返回；`ErrAdvisoryLockNotAcquired`（锁拿不到）、`ErrTimeout`（超过预算）、`ErrCommitUnknown`（提交结果不确定）、`ErrNestedTransaction`、`ErrNotOpen`。`fn` 的 panic 回滚后原样重抛。
 
-- `Timeout` 与 `transactionTimeoutMs` 同时生效时取更早到期的那个；COMMIT 不受这个预算影响，只受 `commitTimeoutMs` 限制。
+- `Timeout` 与 `transactionTimeout` 同时生效时取更早到期的那个；COMMIT 不受这个预算影响，只受 `commitTimeout` 限制。
 - **不自动重试**：try 锁拿不到返回 `ErrAdvisoryLockNotAcquired`，由业务返回"稍后再试"或在上层重试；框架不在请求里空转。blocking 锁由 `lock_timeout` 限制等待，等超时同样返回 `ErrAdvisoryLockNotAcquired`——调用方只需要认这一个"忙"信号。`fn` 只执行一次。
 - **不能嵌套**：ctx 里已经有事务时返回 `ErrNestedTransaction`。嵌套事务会从池里另拿一条连接：同一把锁自己等自己，同一行在两个事务里各有一个对象互相覆盖，并发高时连接池互等。
 
@@ -354,14 +362,14 @@ Procedure(ctx, ProcedureOptions{Lock: AdvisoryLock2(ns, id)}, fn)      // 双 in
 
 | | 正常的语句 | 慢的语句 | 失败的语句 | BEGIN / COMMIT |
 |---|---|---|---|---|
-| `showSQL="true"` | Info | Info（同时配了 `slowSQLMs` 时 Warn） | Error | 失败才记 |
-| `slowSQLMs="200"`（`Config.SlowSQL`） | 不记 | Warn | Error | 慢了、失败才记 |
+| `showSQL="true"` | Info | Info（同时配了 `slowSQL` 时 Warn） | Error | 失败才记 |
+| `slowSQL="200ms"`（`Config.SlowSQL`） | 不记 | Warn | Error | 慢了、失败才记 |
 
-线上建议只配 `slowSQLMs`。慢是指 `cost` 达到这个值，阻塞版咨询锁等锁的时间也算。
+线上建议只配 `slowSQL`。慢是指 `cost` 达到这个值，阻塞版咨询锁等锁的时间也算。
 
-配了 `slowSQLMs` 时，总耗时达到它的 `Procedure` 记一条 Warn `slow procedure`，`dbpool.Query` 记 `slow query callback`，带着 `cost`、`calls`（逻辑交互次数）、`statements`（SQL 条数）。每条语句都不慢、只是次数太多的请求，语句日志里看不到，靠这一条发现；日志带着调用方的 ctx，handler 能取出是哪个请求。
+配了 `slowSQL` 时，总耗时达到它的 `Procedure` 记一条 Warn `slow procedure`，`dbpool.Query` 记 `slow query callback`，带着 `cost`、`calls`（逻辑交互次数）、`statements`（SQL 条数）。每条语句都不慢、只是次数太多的请求，语句日志里看不到，靠这一条发现；日志带着调用方的 ctx，handler 能取出是哪个请求。
 
-**参数只在 `showSQL` 打开时写进日志**：参数里有玩家的数据（token、聊天内容）。只配 `slowSQLMs` 时，慢的、失败的语句记 SQL 模板，`$1` 原样保留。注意失败日志的 `err` 是 PostgreSQL 的原文，个别错误会带上出错的值（比如 `invalid input syntax for type bigint: "..."`）；`Detail` 里的键值不在其中。手写 SQL 直接拼进去的字面量也照样会记。
+**参数只在 `showSQL` 打开时写进日志**：参数里有玩家的数据（token、聊天内容）。只配 `slowSQL` 时，慢的、失败的语句记 SQL 模板，`$1` 原样保留。注意失败日志的 `err` 是 PostgreSQL 的原文，个别错误会带上出错的值（比如 `invalid input syntax for type bigint: "..."`）；`Detail` 里的键值不在其中。手写 SQL 直接拼进去的字面量也照样会记。
 
 单条语句最多记 8 KB，一个 Batch 最多记 50 条，超出的只写长度和条数。
 
@@ -431,7 +439,7 @@ ptable.UserTable.Select(ctx).WhereId(">", lastID).OrderById().Limit(1000).List()
 
 genbeans 给每张表生成 `<genOutput>/<表名>.pdb.go`。`genOutput` 相对 pdb.xml 所在的目录（默认 `./ptable`），在哪个目录下运行生成器都一样。内容没变的文件不重写；要写的文件名被手写文件（第一行不是生成标记）占着时报错，一个文件都不写；输出目录里不再需要的生成文件（第一行是生成标记的 `.go` 文件）会被删掉，手写的文件不碰——所以从 pdb.xml 里删掉一张表，重新生成一次就干净了。生成的 SQL 里表名带 schema（`"public"."user_mail"`），和 genddl 建表的位置一致，不依赖连接的 search_path；`schema` 属性默认 `public`。
 
-`pdb.xml` 由 `readxml.LoadSchema` 读，生成器和 `dbpool.Init` 用的是同一份结果。不认识的元素和属性、写不对的值（整数、布尔值）、缺少的必填属性、重复的 `<primaryKey>` 都报错，带 `文件:行号`，一次全部报出来。以前这些都被 `encoding/xml` 悄悄忽略：`uniqe="true"` 会生成非唯一的 `ListByXxx`、DDL 建成普通索引，唯一约束就这么没了。元素后面的文字（`<variable .../> 自增`）是注释，不检查。
+`pdb.xml` 由 `readxml.LoadSchema` 读，生成器和 `dbpool.Init` 用的是同一份结果。不认识的元素和属性、写不对的值（整数、布尔值、时长）、缺少的必填属性、重复的 `<primaryKey>` 都报错，带 `文件:行号`，一次全部报出来。以前这些都被 `encoding/xml` 悄悄忽略：`uniqe="true"` 会生成非唯一的 `ListByXxx`、DDL 建成普通索引，唯一约束就这么没了。元素后面的文字（`<variable .../> 自增`）是注释，不检查。
 
 生成器只接受框架支持的 schema，其余直接报错。两个生成器共用的规则在 `readxml.Check` 里（表名、列名、类型、主键、索引、分区、名字长度和重名），genbean 和 genddl 拦下的一样；只和 Go 代码有关的（关键字、64 列、`lock`、方法名重复）只有 genbean 查：
 
@@ -477,7 +485,7 @@ genddl 的输出包在 `BEGIN; ... COMMIT;` 里（PostgreSQL 的 DDL 是事务�
 ```xml
 <table name="chat_message" bean="ChatMessage">
     <primaryKey variable="uid,npcId,seq,createdAt"/>
-    <partition variable="createdAt" days="30"/>
+    <partition variable="createdAt" interval="720h"/>
 </table>
 ```
 
@@ -494,8 +502,8 @@ ptable.ChatMessageTable.SelectByUidNpcId(ctx, uid, npcId).CreatedAtBetween(from,
 ```
 
 - **分区列**是 int64，约定存 **unix 秒**。存成毫秒或别的单位时，值落在所有分区之外，`Insert` 当场失败（23514），不会悄悄写错。
-- **周期**：`days` 是几天一个分区，必填。第一个分区从第一次调 `CreatePartitions` 时 `from` 那天的 UTC 零点开始，之后都接着已有的往后切。想固定分界就写 `start`：`start="2026-01-05"`（UTC 零点），或者带时区的零点 `start="2026-01-05T00:00:00+08:00"`；它只在一个分区都没有时起作用。分区名是 `<表名>_YYYYMMDD`，这一段的第一天，只给人看：起止时间从库里读，不从名字推。
-- **改 `days`**：已有的分区不动，新建的按新天数接着切，不用搬数据。分区是提前建好的，所以要等它们用完才轮到新的。
+- **周期**：`interval` 是一个分区多长，必填，写法同第 3 节的时长。必须是 24h 的整数倍，从 `24h` 到 `87840h`（3660 天），否则两个生成器都报错，不截断：分区名只到天，间隔不是整天时可能重名。它是固定的长度：`24h`、`168h`、`720h` 是 1、7、30 天，`720h` 不是自然月。第一个分区从第一次调 `CreatePartitions` 时 `from` 那天的 UTC 零点开始，之后都接着已有的往后切。想固定分界就写 `start`：`start="2026-01-05"`（UTC 零点），或者带时区的零点 `start="2026-01-05T00:00:00+08:00"`；它只在一个分区都没有时起作用。分区名是 `<表名>_YYYYMMDD`，这一段的第一天，只给人看：起止时间从库里读，不从名字推。
+- **改 `interval`**：已有的分区不动，新建的按新间隔接着切，不用搬数据。分区是提前建好的，所以要等它们用完才轮到新的。
 - **主键**可以是几列（逗号分隔），不能自增；主键和唯一索引都必须包含分区列，这是 PostgreSQL 的限制（0A000）。所以数据库保证不了"不含分区列的几列唯一"，比如 (uid, npcId, seq)，要靠业务的锁。
 - **只追加**：插入过的、查出来的行 `SetXxx` panic；不生成 `Delete` / `DeleteById` / `GetById` / `GetAll`，不能写 `lock`。实体没有身份（`Identity()` 恒为 0），不进身份表：同一行查两次是两个对象，因为不能改，不会互相覆盖。事务回滚时，插入过的对象照样恢复成新对象，可以改、可以重新插入。
 - **`InsertAll(ctx, objs)`** 和逐个 `Insert` 一样，但所有行合成一个 Batch，只花一次往返。一行出错整个事务回滚，错误里写着是第几行（`row 2 of 3`）；有插入过的、重复的对象时 panic，一行都不插；空的什么都不做。
@@ -537,6 +545,28 @@ ptable.ChatMessageTable.SelectByUidNpcId(ctx, uid, npcId).CreatedAtBetween(from,
 - **Procedure 与 Transaction 的职责划分与命名**：[design-procedure-transaction.md](design-procedure-transaction.md)（提案，Phase 1-5 已实施）。实施时并入本文正文，并在变更记录里留痕。
 
 ## 7. 变更记录
+
+### 2026-12-24 pdb.xml 的时长改成 Go 的写法（不兼容）
+
+- **改了什么**：根元素的 10 个时长属性去掉 `Ms` 后缀，值从毫秒整数改成 `time.ParseDuration` 的写法（第 3 节）；`<partition>` 的 `days` 换成 `interval`（4.1）。`readxml.Schema` 对应的字段同样改名，类型是 `time.Duration`；`Partition.Days` 换成 `Partition.Interval`。
+- **为什么**：同一个数字以前是秒、后来是毫秒，看属性值认不出单位；带上单位就不会写错。
+- **不兼容**：旧的 `*Ms` 属性和 `days` 报不认识的属性，不带单位的数字报 `missing unit`（包括更早的 `poolMaxConnLifetime="3600"`，那时是秒），没有兼容写法。写了但是空的时长以前当 0，现在报错；负数以前当没写，现在在 `pdb.xml` 里报错（直接写的 `dbpool.Config` 不变，负数仍当没写）。
+- **新的检查**：下发给 PostgreSQL 的四个超时取整后超过 2147483647ms 时 `Open` 报错；以前要到每个事务的 BEGIN 才失败。
+- **没有变的**：不写和 0 的含义、`dbpool.Config` 和 `ProcedureOptions`、分区的边界和名字、`CreatePartitions`、`dbctx.PartitionedTable.Days`。间隔换成相等的值时，生成的 Go 代码和建表 DDL 逐字节不变，不用迁移数据，已有的分区不动。
+- **升级**：下面几步一次做完，旧程序读不了新的 `pdb.xml`，新程序也读不了旧的。
+    1. 改所有 `pdb.xml`，包括部署时覆盖的配置、测试夹具：
+
+        | 以前 | 现在 |
+        |---|---|
+        | `statementTimeoutMs="5000"`，其余 9 个 `*Ms` 同理 | `statementTimeout="5s"` |
+        | 更早的 `poolMaxConnLifetime="3600"`（秒） | `poolMaxConnLifetime="1h"` |
+        | `days="30"` | `interval="720h"`（天数乘 24） |
+        | `slowSQLMs="0"` | `slowSQL="0"`，或者删掉 |
+        | 值是空的、负数 | 删掉这个属性 |
+
+    2. 更新 pdbgen（运行时和两个生成器一起），重新生成代码，跑自己的测试。直接用 `readxml.Schema` 字段的代码跟着改名。
+    3. `gen/ddl -base old.xml` 的基准文件也用现在的写法解析：从旧版本取出来的 `pdb.xml` 先复制一份，把时长属性改好再当基准，不用改历史里的文件。
+
 
 ### 2026-12-23 生成器拒绝 DBName、init；资产核对不再漏判
 

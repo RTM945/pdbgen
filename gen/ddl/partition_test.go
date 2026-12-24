@@ -33,7 +33,7 @@ func partitionSchema(t *testing.T, schemaName, partition, extra string) *readxml
 	return s
 }
 
-const byCreatedAt = `<partition variable="createdAt" days="30"/>`
+const byCreatedAt = `<partition variable="createdAt" interval="720h"/>`
 
 // TestGeneratePartitionedAgainstDatabase 分区表在真实 PG 上：建父表、挂上分区后再跑都无事可做（分区不当成表，
 // 父表的索引读得到）、加列传到分区、分区方式对不上报错。
@@ -111,14 +111,14 @@ func TestGeneratePartitionedAgainstDatabase(t *testing.T) {
 
 	// "end" 是保留字，pg_get_partkeydef 会给它加引号，比较时不能因此对不上
 	for _, tc := range []struct{ partition, want string }{
-		{`<partition variable="end" days="30"/>`, `db=PARTITION BY RANGE (created_at) xml=PARTITION BY RANGE ("end")`},
+		{`<partition variable="end" interval="720h"/>`, `db=PARTITION BY RANGE (created_at) xml=PARTITION BY RANGE ("end")`},
 	} {
 		if _, err := generate(ctx, partitionSchema(t, name, tc.partition, ""), conn); err == nil || !strings.Contains(err.Error(), tc.want) {
 			t.Errorf("换分区列应该报错 %q，实际: %v", tc.want, err)
 		}
 	}
 	exec(`DROP TABLE "` + name + `"."msg"`)
-	byEnd := partitionSchema(t, name, `<partition variable="end" days="30"/>`, "")
+	byEnd := partitionSchema(t, name, `<partition variable="end" interval="720h"/>`, "")
 	exec(gen(byEnd))
 	upToDate(byEnd)
 
@@ -136,8 +136,39 @@ func TestPartitionNames(t *testing.T) {
 	if err := checkSchema(s); err == nil || !strings.Contains(err.Error(), "partition name") {
 		t.Errorf("分区名超长应该报错，实际: %v", err)
 	}
-	s = partitionSchema(t, "public", `<partition variable="uid" days="0"/>`, "")
-	if _, err := generateFrom(s, &Database{}); err == nil || !strings.Contains(err.Error(), "pdb.xml:9: table \"msg\": <partition> days=0 must be") {
-		t.Errorf("days 不对应该报错，实际: %v", err)
+	for interval, printed := range map[string]string{"0": "0s", "36h": "36h0m0s", "87864h": "87864h0m0s"} {
+		s = partitionSchema(t, "public", `<partition variable="uid" interval="`+interval+`"/>`, "")
+		want := `pdb.xml:9: table "msg": <partition> interval=` + printed + " must be a multiple of 24h, from 24h to 87840h"
+		if _, err := generateFrom(s, &Database{}); err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("interval=%s 应该报错 %q，实际: %v", interval, want, err)
+		}
+	}
+}
+
+// TestPartitionIntervalNotInDDL 间隔不属于表结构：建表语句不带它，改了也没有增量。
+func TestPartitionIntervalNotInDDL(t *testing.T) {
+	month, week := partitionSchema(t, "public", byCreatedAt, ""), partitionSchema(t, "public", `<partition variable="createdAt" interval="168h"/>`, "")
+	var ddl [2]string
+	for i, s := range []*readxml.Schema{month, week} {
+		var err error
+		if ddl[i], err = generateFrom(s, &Database{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if ddl[0] != ddl[1] || !strings.Contains(ddl[0], `PARTITION BY RANGE ("created_at")`) {
+		t.Fatalf("建表语句应该一样:\n%s\n%s", ddl[0], ddl[1])
+	}
+	db, err := databaseFromSchema(month, "public")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := generateFrom(week, db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, stmt := range []string{"CREATE TABLE", "CREATE INDEX", "ALTER TABLE"} {
+		if strings.Contains(got, stmt) {
+			t.Errorf("改间隔不应该有增量:\n%s", got)
+		}
 	}
 }

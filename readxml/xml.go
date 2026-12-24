@@ -5,6 +5,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // Schema 是 pdb.xml：根元素 <pdb> 上是生成参数和运行时参数，下面是 <bean> 和 <table>。
@@ -23,32 +24,32 @@ type Schema struct {
 	PoolMaxConns int32
 	PoolMinConns int32
 
-	// 时间一律是毫秒，名字以 Ms 结尾
-	PoolMaxConnLifetimeMs   int
-	PoolMaxConnIdleTimeMs   int
-	PoolHealthCheckPeriodMs int
+	// 时长在 pdb.xml 里一律是 time.ParseDuration 的写法（200ms、1m30s），必须带单位；没写和 0 一样，表示用默认值
+	PoolMaxConnLifetime   time.Duration
+	PoolMaxConnIdleTime   time.Duration
+	PoolHealthCheckPeriod time.Duration
 
-	StatementTimeoutMs                int
-	IdleInTransactionSessionTimeoutMs int
-	LockTimeoutMs                     int
+	StatementTimeout                time.Duration
+	IdleInTransactionSessionTimeout time.Duration
+	LockTimeout                     time.Duration
 
-	// TransactionTimeoutMs 一次 Procedure（BEGIN 到 COMMIT）或 dbpool.Query 回调的客户端总时长上限。
+	// TransactionTimeout 一次 Procedure（BEGIN 到 COMMIT）或 dbpool.Query 回调的客户端总时长上限。
 	// statement_timeout 只管单条语句，管不住"很多条语句加起来很慢"；
 	// PG 17 之前也没有事务级的 GUC，所以只能在客户端这边包一层。
-	TransactionTimeoutMs int
+	TransactionTimeout time.Duration
 
-	// ServerTransactionTimeoutMs 是服务端的 transaction_timeout（PG 17+），拼进 BEGIN 兜底：
+	// ServerTransactionTimeout 是服务端的 transaction_timeout（PG 17+），拼进 BEGIN 兜底：
 	// 客户端预算到期后 pgx 会断开连接、发取消请求，但不保证送达，送不到时服务端的事务靠它结束。超时时服务端断开整个会话（FATAL）。
-	// 0 不下发（PG 17 之前的库没有这个参数，下发了每个事务都会失败）；配了就必须大于 TransactionTimeoutMs。
-	ServerTransactionTimeoutMs int
+	// 0 不下发（PG 17 之前的库没有这个参数，下发了每个事务都会失败）；配了就必须大于 TransactionTimeout。
+	ServerTransactionTimeout time.Duration
 
-	// CommitTimeoutMs 等 COMMIT / ROLLBACK 结果的上限，0 表示用默认值（dbpool.Config.CommitTimeout）。
-	CommitTimeoutMs int
+	// CommitTimeout 等 COMMIT / ROLLBACK 结果的上限，0 表示用默认值（dbpool.Config.CommitTimeout）。
+	CommitTimeout time.Duration
 
 	ShowSQL bool
 
-	// SlowSQLMs 执行时间达到它的语句记 Warn 日志，失败的记 Error，不需要打开 showSQL；0 表示不记（dbpool.Config.SlowSQL）。
-	SlowSQLMs int
+	// SlowSQL 执行时间达到它的语句记 Warn 日志，失败的记 Error，不需要打开 showSQL；0 表示不记（dbpool.Config.SlowSQL）。
+	SlowSQL time.Duration
 
 	AppName string
 

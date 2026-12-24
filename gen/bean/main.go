@@ -24,6 +24,7 @@ import (
 	"strconv"
 	"strings"
 	"text/template"
+	"time"
 
 	"pdbgen/readxml"
 )
@@ -369,8 +370,9 @@ func buildTableGen(schema *readxml.Schema, table readxml.Table) (tableGen, error
 	if table.Partition != nil {
 		f := fields[table.Partition.Variable]
 		gen.Partition, gen.PartitionSQL = &f, readxml.SnakeCase(f.Name)
-		start, _ := table.Partition.StartTime() // 写错的 readxml.Check 报过了
-		gen.PartitionDays, gen.PartitionStart, gen.PartitionUnix = table.Partition.Days, table.Partition.Start, start.Unix()
+		start, _ := table.Partition.StartTime() // 写错的 readxml.Check 报过了，间隔也保证是整天
+		gen.PartitionDays = int(table.Partition.Interval / (24 * time.Hour))
+		gen.PartitionStart, gen.PartitionUnix = table.Partition.Start, start.Unix()
 		pkFields = nil
 		for _, name := range pk.Variables() {
 			pkFields = append(pkFields, fields[name])

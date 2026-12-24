@@ -3,10 +3,10 @@
      genOutput="./ptable"
      schema="public"
      poolMaxConns="100" poolMinConns="10"
-     poolMaxConnLifetimeMs="3600000" poolMaxConnIdleTimeMs="1800000"
-     poolHealthCheckPeriodMs="60000"
-     statementTimeoutMs="5000" idleInTransactionSessionTimeoutMs="5000"
-     lockTimeoutMs="1000"
+     poolMaxConnLifetime="1h" poolMaxConnIdleTime="30m"
+     poolHealthCheckPeriod="1m"
+     statementTimeout="5s" idleInTransactionSessionTimeout="5s"
+     lockTimeout="1s"
      showSQL="true"
      appName="lobby-svc">
     <!--
